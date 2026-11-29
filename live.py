@@ -8669,6 +8669,13 @@ class LiveBot(core.Bot):
         rows, share = self.preopen_range("按价格档位")
         return levels_between(rows, first, last, share, since_ms, week) if rows else None
 
+    def preopen_hours(self, first: str, last: str, since_ms: int = 0, week: str = "") -> list[dict] | None:
+        """The review page's 预挂按开始小时 over the Beijing dates ``first``..``last`` (preopen.hours_between, 1.154.86) — under 按市场,
+        on its days, as preopen_levels. None when the mode has no record at all (the block is not shown)."""
+        from preopen import hours_between
+        rows, _ = self.preopen_range("按开始小时")
+        return hours_between(rows, first, last, since_ms, week) if rows else None
+
     def preopen_weekend(self, first: str, last: str, since_ms: int = 0, scope: str = "crypto") -> dict | None:
         """The review page's 周末数据 of the pre-open mode (preopen.weekend_review, 1.154.80) over the Beijing dates ``first``..``last``,
         as preopen_cards reads the records; ``archive_note`` when the archive's counts could not stand for its records (the
@@ -8728,13 +8735,14 @@ class LiveBot(core.Bot):
     def sim_analysis(self, trades: list[dict], marks: Any, flt: Any = None) -> dict:
         out = super().sim_analysis(trades, marks, flt)
         if not flt:  # the filter bar picks the model trader's records; the pre-open mode's rows stand beside them unfiltered
-            from preopen import cards_today, levels_between
+            from preopen import cards_today, hours_between, levels_between
             rows = self.preopen_rows()
             if rows:
                 out["cards_today"] = [*out.get("cards_today", []), *cards_today(rows, self.market.now_ms())]  # 1.131.5: the 49¢ pairs in 今日按市场
                 # 1.154.35: 预挂按价格档位 under 按市场, today's (none of today's windows is archived yet: no share needed)
                 today = dt.datetime.fromtimestamp(self.market.now_ms() / 1000, core.BEIJING).date().isoformat()
                 out["preopen_levels_today"] = levels_between(rows, today, today)
+                out["preopen_hours_today"] = hours_between(rows, today, today)  # 1.154.86: 预挂按开始小时, today's
         return out
 
     def preopen_filled(self, days: int = 30) -> dict[tuple[str, int], float]:
@@ -8753,13 +8761,14 @@ class LiveBot(core.Bot):
 
     async def cmd_preopen(self, req: core.Request) -> str:
         action = req.args[0].lower() if req.args else ""
-        if action == "weekend" and len(req.args) > 1 and req.args[1].lower() in {"on", "off"}:  # 1.138.2: PREOPEN_WEEKEND from Telegram
+        if action == "weekend" and len(req.args) > 1 and req.args[1].lower() in {"on", "off", "btc"}:  # 1.138.2: PREOPEN_WEEKEND from Telegram (btc: 1.154.86)
             result = await self.control_kept(self.control_set({"PREOPEN_WEEKEND": req.args[1].lower()}))
             if not result["ok"] and "已在运行中生效" not in result["message"]:  # (in force, not yet in the database: said in the answer below)
                 return "❌ " + result["message"]
             await self.preopen_apply()
             return (result["message"] + "\n" + ("周末不挂：北京时间周六 00:00 到周一 08:00 开始的场次不挂，已挂的撤掉，周一 08:00 起恢复" if req.args[1].lower() == "off"
-                                                 else "周末照挂") + ("\n" + self.preopen.status() if self.preopen is not None else ""))
+                                                 else "周末只挂 BTC：北京时间周六 00:00 到周一 08:00 开始的场次只挂 BTC 的卡，其他卡已挂的撤掉，周一 08:00 起恢复"
+                                                 if req.args[1].lower() == "btc" else "周末照挂") + ("\n" + self.preopen.status() if self.preopen is not None else ""))
         if action in {"on", "off"}:  # saved on the control page's record and applied at once, as the page would
             result = await self.control_kept(self.control_set({"PREOPEN_15M": action}))
             if not result["ok"] and "已在运行中生效" not in result["message"]:

@@ -56,7 +56,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.154.85"
+VERSION = "1.154.86"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -630,6 +630,7 @@ class PreopenSettings:
     # 1.154.64: neither given, the limits Predict's own answers on the mode's key say (core.preopen_app_limits) — the user: "默认这个速度"
     app_auto: bool = True      # PREOPEN_APP_AUTO
     weekend: bool = True       # PREOPEN_WEEKEND: off = no window starting Saturday 00:00 to Monday 08:00 (Beijing time) is quoted, resting ones withdrawn (1.136.0; 1.139.2)
+    weekend_only: frozenset = frozenset()  # PREOPEN_WEEKEND=btc (1.154.86): on the weekend only these cards (BTC's); empty = every card of markets
     balance_cap: bool = True   # PREOPEN_BALANCE_CAP (1.154.83): a market's bids kept within the USDT balance — a level past it held back, placed once there is room (preopen.room_problem)
     db: str = ""
     # 1.152.0: BTC 5-minute's own timing (PREOPEN_BTC5_*), each 0 = the general one above — a five-minute window's cancel, expiry,
@@ -705,7 +706,10 @@ class PreopenSettings:
                    else frozenset(stems.get(w.lower(), w.upper()) for w in wanted))  # none = no card: the page's 一键全关 (1.136.0)
         price = D(cents) / 100
         exclusive = str(e.get("PREOPEN_EXCLUSIVE", "off")).strip().lower() == "on"
-        weekend = str(e.get("PREOPEN_WEEKEND", "on")).strip().lower() != "off"
+        weekend_mode = str(e.get("PREOPEN_WEEKEND", "on")).strip().lower()
+        weekend = weekend_mode != "off"
+        # 1.154.86 (the owner: "加个周末可以只挂BTC的选项"): btc — on the weekend BTC's cards alone (15-minute, 5-minute, hourly, daily)
+        weekend_only = frozenset(r.key for r in preopen_cards() if str(r.coin) == "BTC") if weekend_mode == "btc" else frozenset()
         balance_cap = str(e.get("PREOPEN_BALANCE_CAP", "on")).strip().lower() != "off"  # 1.154.83
         app_auto = str(e.get("PREOPEN_APP_AUTO", "on")).strip().lower() != "off"
         try:
@@ -785,7 +789,7 @@ class PreopenSettings:
             if item != PREOPEN_NOTHING_OWN:
                 own.append((key, item))
         return cls(enabled, poll=poll, cancel_seconds=cancel, expiry_seconds=expiry, entry_seconds=entry, ahead_minutes=ahead, max_open_usd=cap,
-                   price=price, shares=D(shares), markets=markets, exclusive=exclusive, weekend=weekend, balance_cap=balance_cap, db=cls.db_of(e),
+                   price=price, shares=D(shares), markets=markets, exclusive=exclusive, weekend=weekend, weekend_only=weekend_only, balance_cap=balance_cap, db=cls.db_of(e),
                    levels=tuple((D(c) / 100, D(s)) for c, s in levels), deep_ahead_minutes=deep, limit_gap_pct=limit_gap, open_quiet_minutes=open_quiet,
                    app_trading=app[0], app_general=app[1], app_auto=app_auto, own=tuple(own))
 
@@ -1064,7 +1068,7 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
      "每分钟最多 1000 次，不低于原来的 220；关 = 都按每分钟 220 次。11-26 主 Key 报的是 5000、规则吃单 Key 2000，却都按 220 跑：盘口读取在规则吃单 Key 上排队，一分钟里等了 182 秒"),
     ("PREOPEN_EXCLUSIVE", "预挂时原策略暂停开新仓", "开 = 本模式真实运行时普通模型策略不开新仓（原策略也在交易同一批 15 分钟市场时建议开）；关 = 两边同时跑，额度和日亏损合并计算"),
     ("PREOPEN_MARKETS", "预挂哪几张卡", "点亮要挂的卡，可多选，全选 = all（默认只挂 BTC）；BTC 5分、ETH 5分、BNB 5分 是每 5 分钟一场的卡（1.137.0，只给预挂用）；BTC 小时、ETH 小时、BNB 小时 是每小时一场（bitcoin-up-or-down-<日期>-<几点>-et，那一小时开始前撤单），BTC 日、ETH 日、BNB 日 是每天一场（<币>-up-or-down-on-<日期>，前一天 12:00 ET 开始，开始前撤单）（1.142.0，只给预挂用）；“一键全关”= none：一张都不挂、已挂的预挂单撤掉，本模式仍开着，再点亮一张就恢复；和“做哪些市场”互不影响：那边排除 15 分钟卡只管原策略，预挂只认这里"),
-    ("PREOPEN_WEEKEND", "周末也挂", "开 = 周末的场次照挂；关 = 周末不挂：北京时间周六 00:00 到周一 08:00 开始的场次不挂（周日晚到周一早上是币圈最薄的时段），周五起就不挂周六的场次，周末里已挂的按“设置不同”撤掉（不算再报价次数），周一 08:00 起恢复。"
+    ("PREOPEN_WEEKEND", "周末也挂", "开 = 周末的场次照挂；btc = 周末只挂 BTC 的卡（15 分钟、5 分钟、小时、日卡，前提是上面点亮了），其他卡周末不挂、已挂的撤掉（1.154.86）；关 = 周末不挂：北京时间周六 00:00 到周一 08:00 开始的场次不挂（周日晚到周一早上是币圈最薄的时段），周五起就不挂周六的场次，周末里已挂的按“设置不同”撤掉（不算再报价次数），周一 08:00 起恢复。"
      "按北京时间一律不挂：除了 BTC、ETH、BNB 这些周末也有场次的卡，美股卡周五美东 11:00（夏令时 12:00）以后的场次、黄金原油周五尾盘和周一早上重开后的场次也落在这段里，一样不挂（1.154.80 起说明写准，做法没变）"),
     ("PREOPEN_BALANCE_CAP", "一场挂单不超过余额", "开 = 同一场（一个市场）这个模式两边所有档的挂单合计不超过账户里的 USDT 余额：再挂一档会超过的，这一档先不挂，每分钟看一次、余额够了再挂，靠近市场价的档先挂（Predict 会作废同一场超过余额的挂单，作废满 5 次这一场的这一档就不再挂）；被 Predict 作废时这一场超过余额的不算次数。关 = 照挂（超过余额的由 Predict 作废）。1.154.83"),
     ("PREOPEN_SHARES", "预挂每边份数", "1～500：每场每边各挂这么多份（默认 10），每边不少于 $1"),
@@ -13931,7 +13935,7 @@ CONTROL_FORMS: dict[str, dict] = {
     "LIVE": {"kind": "choice", "group": "策略", "options": [["off", "off 只记账"], ["pause", "pause 登录不开仓"], ["on", "on 真实下单"]]},
     "PREOPEN_15M": {"kind": "choice", "group": "预挂", "options": [["off", "off 关"], ["on", "on 开（需要 LIVE=on）"]]},
     "PREOPEN_MARKETS": {"kind": "multi", "group": "预挂", "none": "none", "options": [["btc", "BTC"], ["eth", "ETH"], ["bnb", "BNB"], ["btc5", "BTC 5分"], ["eth5", "ETH 5分"], ["bnb5", "BNB 5分"], ["btc1h", "BTC 小时"], ["eth1h", "ETH 小时"], ["bnb1h", "BNB 小时"], ["btc1d", "BTC 日"], ["eth1d", "ETH 日"], ["bnb1d", "BNB 日"], ["xau", "黄金"], ["cl", "原油"], ["skhynix", "SK 海力士"], ["unitree", "宇树"], ["zhipu", "智谱"], ["mu", "美光"], ["sndk", "闪迪"], ["avgo", "博通"], ["spcx", "SPCX"], ["nvda", "英伟达"], ["googl", "谷歌"], ["meta", "Meta"], ["tsm", "台积电"], ["amzn", "亚马逊"], ["qqq", "纳指ETF"], ["spy", "标普ETF"], ["msft", "微软"]]},  # 1.130.7: pick the cards one by one; 1.134.0: 黄金、原油、智谱; 1.135.0: 美股 12 张; 1.136.0: "none" = the page's 一键全关
-    "PREOPEN_WEEKEND": {"kind": "choice", "group": "预挂", "options": [["on", "on 周末照挂"], ["off", "off 周末不挂"]]},
+    "PREOPEN_WEEKEND": {"kind": "choice", "group": "预挂", "options": [["on", "on 周末照挂"], ["btc", "btc 周末只挂 BTC"], ["off", "off 周末不挂"]]},  # (btc: 1.154.86)
     "PREOPEN_BALANCE_CAP": {"kind": "choice", "group": "预挂", "options": [["on", "on 不超过余额"], ["off", "off 照挂"]]},  # 1.154.83
     "PREOPEN_APP_AUTO": {"kind": "choice", "group": "预挂", "options": [["on", "on 自动（照 Predict 报的）"], ["off", "off 不自动"]]},  # 1.154.64
     "PREDICT_RATE_AUTO": {"kind": "choice", "group": "预挂", "options": [["on", "on 按各自报的限额"], ["off", "off 都按 220"]]},  # 1.154.66
@@ -17697,7 +17701,7 @@ details.hint{margin:4px 0 8px}details.hint>summary{display:inline-flex;align-ite
 <div class="btns"><a class="btn" id="back" href="#">← 概率页</a><a class="btn" id="ctl" href="#">⚙ 控制台</a><details class="menu" id="exports"><summary class="btn">导出 ▾</summary><div class="mlist"><a id="csv" href="journal.csv" download="交易日记.csv">交易日记 CSV</a><a id="scsv" href="summary.csv" download="复盘汇总.csv">复盘汇总 CSV</a><a id="mcsv" href="samples.csv" download="模型样本.csv">模型样本 CSV</a><a id="json" href="journal.json?full=1" download="交易日记.json">交易日记 JSON</a></div></details></div>
 <div class="tiles" id="tiles"></div>
 <section class="box" id="sumbox"><div class="hd" id="sumhd"><h2>每日汇总</h2><span class="sum" id="sumsum"></span><button type="button" class="lnk" id="foldsum">收起</button></div>
-<div class="body" id="sumbody"><div class="note fline" id="sumfilt" hidden></div><div class="tbl" id="summary"></div><div class="sec" id="d-detail" hidden></div><h3>按市场 · <span id="scrng">今天</span> <button type="button" class="lnk" id="scref" title="立即重读（列表、每日汇总、复盘分析一起；页面每 60 秒也会自动刷新）">刷新</button><span id="scat"></span></h3><div class="tbar" id="cbar"><button type="button" class="tq on" data-r="today">今天</button><button type="button" class="tq" data-r="yesterday">昨天</button><button type="button" class="tq" data-r="7d">近 7 天</button><button type="button" class="tq" data-r="30d">近 30 天</button><button type="button" class="tq" data-r="all">全部</button><select class="tver" id="cver" aria-label="从某个版本更新起到现在"><option value="">版本更新起…</option></select><details class="cust" id="ccust"><summary>自定义</summary><span class="tcust"><input type="date" id="cfrom" aria-label="开始日期"><span class="mut">到</span><input type="date" id="cto" aria-label="结束日期"><button type="button" id="cgo">查看</button></span></details><span class="tcust" id="cweek"><button type="button" class="tq on" data-w="">全部日子</button><button type="button" class="tq" data-w="weekend">仅周末</button><button type="button" class="tq" data-w="weekday">仅工作日</button></span></div><div class="tbl" id="s-cards"></div><div class="sec" id="s-detail" hidden></div><details class="hint"><summary>说明</summary><p>选的日子（北京时间）里下单的记录按卡片汇总，15 分钟涨跌的各个窗口合在一张卡片下；开盘前预挂（两边挂）单独成行，名字后带“· 开盘前预挂”，按场次开始的日期算，下单时预期按五五开算。<b>偏离</b> = 实际盈亏比下单时预期差了几个 σ（σ 按下单时的概率算）：±2σ 以内可能只是运气，低于 −2σ 就不像运气了，是这个市场有问题。点一行看明细：原策略是这段时间的每一笔；开盘前预挂是钱亏在哪——只成交一边时那边赢几成、按开始时间、按成交时距开场、按方向和价格档。</p><p>按下单日期（北京时间）统计，开盘前预挂的场次按场次开始的日期计入当天，点开那一天有单独的“开盘前预挂”一行；盈亏是这些记录里已结算的，持仓中的另计（挂单 = 还在挂着的记录）；浮动盈亏 = 持仓按现在盘口中间价估（双边都有报价的才算）；每天下面按市场类型和挂/吃拆开。</p></details><div id="plbox" hidden><h3>预挂按价格档位 · <span id="plrng">今天</span> <span class="small mut" style="font-weight:normal">（日期跟着上面“按市场”选的）</span></h3><div id="p-levels"></div></div></div></section>
+<div class="body" id="sumbody"><div class="note fline" id="sumfilt" hidden></div><div class="tbl" id="summary"></div><div class="sec" id="d-detail" hidden></div><h3>按市场 · <span id="scrng">今天</span> <button type="button" class="lnk" id="scref" title="立即重读（列表、每日汇总、复盘分析一起；页面每 60 秒也会自动刷新）">刷新</button><span id="scat"></span></h3><div class="tbar" id="cbar"><button type="button" class="tq on" data-r="today">今天</button><button type="button" class="tq" data-r="yesterday">昨天</button><button type="button" class="tq" data-r="7d">近 7 天</button><button type="button" class="tq" data-r="30d">近 30 天</button><button type="button" class="tq" data-r="all">全部</button><select class="tver" id="cver" aria-label="从某个版本更新起到现在"><option value="">版本更新起…</option></select><details class="cust" id="ccust"><summary>自定义</summary><span class="tcust"><input type="date" id="cfrom" aria-label="开始日期"><span class="mut">到</span><input type="date" id="cto" aria-label="结束日期"><button type="button" id="cgo">查看</button></span></details><span class="tcust" id="cweek"><button type="button" class="tq on" data-w="">全部日子</button><button type="button" class="tq" data-w="weekend">仅周末</button><button type="button" class="tq" data-w="weekday">仅工作日</button></span></div><div class="tbl" id="s-cards"></div><div class="sec" id="s-detail" hidden></div><details class="hint"><summary>说明</summary><p>选的日子（北京时间）里下单的记录按卡片汇总，15 分钟涨跌的各个窗口合在一张卡片下；开盘前预挂（两边挂）单独成行，名字后带“· 开盘前预挂”，按场次开始的日期算，下单时预期按五五开算。<b>偏离</b> = 实际盈亏比下单时预期差了几个 σ（σ 按下单时的概率算）：±2σ 以内可能只是运气，低于 −2σ 就不像运气了，是这个市场有问题。点一行看明细：原策略是这段时间的每一笔；开盘前预挂是钱亏在哪——只成交一边时那边赢几成、按开始时间、按成交时距开场、按方向和价格档。</p><p>按下单日期（北京时间）统计，开盘前预挂的场次按场次开始的日期计入当天，点开那一天有单独的“开盘前预挂”一行；盈亏是这些记录里已结算的，持仓中的另计（挂单 = 还在挂着的记录）；浮动盈亏 = 持仓按现在盘口中间价估（双边都有报价的才算）；每天下面按市场类型和挂/吃拆开。</p></details><div id="plbox" hidden><h3>预挂按价格档位 · <span id="plrng">今天</span> <span class="small mut" style="font-weight:normal">（日期跟着上面“按市场”选的）</span></h3><div id="p-levels"></div></div><div id="phbox" hidden><h3>预挂按开始小时 · <span id="phrng">今天</span> <span class="small mut" style="font-weight:normal">（北京时间，全部卡合在一起；日期跟着上面“按市场”选的）</span></h3><div id="p-hours"></div></div></div></section>
 <section class="box" id="wkbox"><div class="hd" id="wkhd"><h2>周末数据</h2><span class="sum" id="wksum"></span><button type="button" class="lnk" id="foldwk">展开</button></div>
 <div class="body" id="wkbody" hidden><div class="tbar" id="wkbar"><button type="button" class="tq" data-s="last">本 / 上个周末</button><button type="button" class="tq on" data-s="4w">近 4 个周末</button><button type="button" class="tq" data-s="8w">近 8 个周末</button><button type="button" class="tq" data-s="all">全部周末</button><select class="tver" id="wkver" aria-label="从某个版本更新起到现在"><option value="">版本更新起…</option></select><details class="cust" id="wkcust"><summary>自定义</summary><span class="tcust"><input type="date" id="wkfrom" aria-label="开始日期"><span class="mut">到</span><input type="date" id="wkto" aria-label="结束日期"><button type="button" id="wkgo">查看</button></span></details></div>
 <div class="tbar" id="wkbar2"><button type="button" class="tq on" data-c="crypto">仅加密</button><button type="button" class="tq" data-c="all">全部卡</button><span class="mut">｜</span><button type="button" class="tq on" data-m="preopen">开盘前预挂</button><button type="button" class="tq" data-m="sim">原策略</button><button type="button" class="tq" data-m="both">两个都看</button></div>
@@ -17947,13 +17951,27 @@ function fillVersions(sel,cur){  // 1.154.70: the versions a span may begin at (
 function cardsView(S){  // 按市场: today's rows come with the summary's analysis; other days are read from the server (journal.json?cards=1&…), again after each refresh
   const cel=document.getElementById("s-cards"),lab=document.getElementById("scrng");fillVersions(document.getElementById("cver"),cardSince);
   if(cardRng==="today"&&!cardSince&&!cardWeek){lab.textContent="今天";const ct=(S.a||{}).cards_today||[];cel.replaceChildren(ct.length?cardsTable(ct):$("p","small mut","今天还没有记录"));cardDetail(ct,"今天");
-    levelsView((S.a||{}).preopen_levels_today,"今天");return}
+    levelsView((S.a||{}).preopen_levels_today,"今天");hoursView((S.a||{}).preopen_hours_today,"今天");return}
   const fk=filterKey(),q=["cards=1",...cardsRange()].join("&")+(fk?"&"+fk:""),c=cardsCache[q];if(!c||c.at!==okAt)loadCards(q);
-  if(!c||!c.data){cel.replaceChildren($("p","small mut",c&&c.error?"读取失败："+c.error:"读取中…"));cardDetail([],"");levelsView(null,"",c&&c.error?"读取失败："+c.error:"读取中…");return}
+  if(!c||!c.data){cel.replaceChildren($("p","small mut",c&&c.error?"读取失败："+c.error:"读取中…"));cardDetail([],"");levelsView(null,"",c&&c.error?"读取失败："+c.error:"读取中…");hoursView(null,"",c&&c.error?"读取失败："+c.error:"读取中…");return}
   const j=c.data,fi=document.getElementById("cfrom"),ti=document.getElementById("cto");lab.textContent=j.label;
   if(document.activeElement!==fi&&document.activeElement!==ti){fi.value=j.from;ti.value=j.to}fi.max=ti.max=j.today;
   const kids=[];if(c.error)kids.push($("p","small bad","刷新失败："+c.error+"，下面是上一次读到的"));
-  kids.push((j.rows||[]).length?cardsTable(j.rows):$("p","small mut","这段时间没有记录"));cel.replaceChildren(...kids);cardDetail(j.rows||[],j.label);levelsView(j.preopen_levels,j.label)}
+  kids.push((j.rows||[]).length?cardsTable(j.rows):$("p","small mut","这段时间没有记录"));cel.replaceChildren(...kids);cardDetail(j.rows||[],j.label);levelsView(j.preopen_levels,j.label);hoursView(j.preopen_hours,j.label)}
+function hoursView(ph,label,wait){  // 预挂按开始小时 (1.154.86; the owner: "复盘可以看主要盈利都在哪个时间段不"): every card's windows by the Beijing hour they start, on 按市场's days (preopen.hours_between)
+  const box=document.getElementById("phbox"),el=document.getElementById("p-hours");
+  if(wait){if(!box.hidden)el.replaceChildren($("p","small mut",wait));return}
+  if(!ph){box.hidden=true;el.replaceChildren();return}  // no pre-open mode (or the filter bar on)
+  box.hidden=false;document.getElementById("phrng").textContent=label;
+  const done=ph.filter(r=>r.settled_shares>0),pick=(xs,n)=>xs.slice(0,n).map(r=>{const s=$("span","",r.name+" ");s.append(poPn(r.pnl));return s});
+  const kids=[];
+  if(done.length){const up=[...done].filter(r=>r.pnl>0).sort((a,b)=>b.pnl-a.pnl),down=[...done].filter(r=>r.pnl<0).sort((a,b)=>a.pnl-b.pnl);
+    const line=(t,xs)=>{const p=$("p","small",t);xs.forEach((x,i)=>{if(i)p.append("、");p.append(x)});return p};
+    if(up.length)kids.push(line("赚得最多：",pick(up,3)));if(down.length)kids.push(line("亏得最多：",pick(down,3)))}
+  kids.push(ph.length?wkTable(ph,"开始（北京时间）",false):$("p","small mut","这段时间预挂没有有成交的场次"),
+    hint("按场次开始的小时（北京时间）合在一起：所有卡、选的这几天里同一个小时算一行。预期 = 按五五开一份值 50¢ 减买价（47¢ 一份预期赚 3¢）；实际 − 预期在 ±2σ 以内可以是运气，低于 −2σ 就不像运气了。"
+      +"两边都成交的场次配成对的部分稳赚 1 − 两边价格；只成交一边：那边赢的场次 / 只成交一边的场次，赢的比例要高过保本线（买价）才赚。没成交就撤掉的单不在这里（归档只按日期记，分不出小时），所以没有成交率。"));
+  el.replaceChildren(...kids)}
 function levelsView(pl,label,wait){  // 预挂按价格档位 (1.154.35; the user: "这个也可以用时间选择，给这个查看方式往上调"): under 按市场, on its days — each price level's settled fills against a coin toss (preopen.levels_between)
   const box=document.getElementById("plbox"),el=document.getElementById("p-levels");
   if(wait){if(!box.hidden)el.replaceChildren($("p","small mut",wait));return}  // (the days' figures on their way: the block keeps its place)
@@ -27506,6 +27524,10 @@ class Bot:
         """The pre-open mode's 预挂按价格档位 over those dates (LiveBot.preopen_levels, 1.154.35); None here: the block is not shown."""
         return None
 
+    def preopen_hours(self, first: str, last: str, since_ms: int = 0, week: str = "") -> list[dict] | None:
+        """The pre-open mode's 预挂按开始小时 over those dates (LiveBot.preopen_hours, 1.154.86); None here: the block is not shown."""
+        return None
+
     def preopen_weekend(self, first: str, last: str, since_ms: int = 0, scope: str = "crypto") -> dict | None:
         """The pre-open mode's 周末数据 (LiveBot.preopen_weekend, 1.154.80); None here, where there is no mode."""
         return None
@@ -27571,13 +27593,15 @@ class Bot:
             except Exception as error:  # the rows still come; open trades just cannot be marked
                 LOG.warning("journal: markets unavailable: %s", clean_error(error) or type(error).__name__)
         rows = sim_by_card(trades, self.sim_marks(markets, now_ms))
-        levels = None
+        levels = hours = None
         if not flt:  # the filter bar picks the model trader's records; the pre-open mode's rows stand beside them unfiltered (as in sim_analysis)
             rows += self.preopen_cards(d0.isoformat(), d1.isoformat(), since_ms, week)
             levels = self.preopen_levels(d0.isoformat(), d1.isoformat(), since_ms, week)  # 1.154.35: 预挂按价格档位 under 按市场, on its days
+            hours = self.preopen_hours(d0.isoformat(), d1.isoformat(), since_ms, week)  # 1.154.86: 预挂按开始小时, on its days
         return {"version": VERSION, "server_ms": now_ms, "generated_at": stamp(now_ms) + "（北京时间）", "filter": flt,
                 "from": d0.isoformat(), "to": d1.isoformat(), "today": today.isoformat(), "since": since_ms,
-                "range": rng if not since_ms and (rng in JOURNAL_RANGES or rng == "all") else "", "label": label, "week": week, "rows": rows, "preopen_levels": levels}
+                "range": rng if not since_ms and (rng in JOURNAL_RANGES or rng == "all") else "", "label": label, "week": week, "rows": rows, "preopen_levels": levels,
+                "preopen_hours": hours}
 
     def journal_weekend(self, span: str = "4w", frm: str = "", to: str = "", since: str = "", scope: str = "crypto") -> dict:
         """journal.json?weekend=1&span=last | 4w | 8w | all (or &from=…&to=…, &since=<ms>) &scope=crypto | all — the review page's
@@ -29265,7 +29289,8 @@ class Bot:
                   "PREOPEN_LIMIT_GAP_PCT": f"{c.preopen.limit_gap_pct:g}", "PREOPEN_OPEN_QUIET_MINUTES": str(c.preopen.open_quiet_minutes),
                   "PREOPEN_MARKETS": ("all" if c.preopen.markets >= {r.key for r in preopen_cards()} else "none" if not c.preopen.markets
                                       else ",".join(r.short for r in preopen_cards() if r.key in c.preopen.markets)),
-                  "PREOPEN_WEEKEND": flag(c.preopen.weekend), "PREOPEN_BALANCE_CAP": flag(c.preopen.balance_cap),
+                  "PREOPEN_WEEKEND": "btc" if c.preopen.weekend and c.preopen.weekend_only else flag(c.preopen.weekend),  # (btc: 1.154.86)
+                  "PREOPEN_BALANCE_CAP": flag(c.preopen.balance_cap),
                   "PREOPEN_AHEAD_MINUTES": str(c.preopen.ahead_minutes), "PREOPEN_CANCEL_SECONDS": str(c.preopen.cancel_seconds),
                   "PREOPEN_EXPIRY_SECONDS": str(c.preopen.expiry_seconds), "PREOPEN_ENTRY_SECONDS": str(c.preopen.entry_seconds),
                   "PREOPEN_BTC5_CANCEL_SECONDS": str(c.preopen.btc5_cancel_seconds), "PREOPEN_BTC5_EXPIRY_SECONDS": str(c.preopen.btc5_expiry_seconds),
