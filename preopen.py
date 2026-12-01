@@ -94,6 +94,12 @@ FIRST_WARM_S = 60.0           # ...and the fresh listings' client's (first_keep_
 GIVE_WAY_MAX_S = 20.0     # 1.154.23: what waits for the rule taker's seconds (Controller.yielding) waits no longer than this
 HOLD_RETRY_MS = 5_000     # a held candidate (hold(): a stale snapshot, the cooldown, the pause; or the budget) waits this long on the side, then is placed again — never read again meanwhile
 FRESH_FIRST_MS = 10 ** 13  # 1.154.8: a window found at its listing is queued this far ahead of any start — placed before the backlog (queue_rank)
+# 1.154.94 (the owner picked it after /preopen 排队, 12-02 10:00: four cards listed together, seven levels each — BNB 5-minute's first
+# level rested 0.3 s after it was found, BTC 15-minute's 2.0 s, BTC 5-minute's 1.6 s): a listing's deeper levels wait this long on the
+# side before they are queued, the first levels of every card listed with them going out alone meanwhile — on the fresh listings'
+# client, its token bucket and the workers. Nobody stood at the deeper prices as they were placed (同价位中位 0 份), and nobody's
+# queue position there is lost by a few seconds
+FRESH_DEEP_WAIT_MS = 3_000
 FIRST_SNAPSHOT_GRACE_MS = 300_000  # 1.154.8: after a start, the status re-reads and the known windows' re-reads wait for the first account snapshot
 #                                    (every placement does) — this long at most, so a snapshot failing for good stops neither
 ERROR_RETRY_MS = 30_000   # ...and one whose placement raised (a read failed, the market's tokens could not be told) this long
@@ -3352,6 +3358,7 @@ class Controller:
         self.parked: dict[str, tuple[int, dict]] = {}  # slug -> (retry_ms, candidate): held by hold() or the budget, placed again HOLD_RETRY_MS on, still queued
         self.full_scan_ms = 0  # discover: when the last full scan ran (FULL_SCAN_MS)
         self.keep_on_stop = False  # the owner's stop for a settings change: the orders stay on the book, the next controller takes them over
+        self.relevelled = 0  # 1.154.95: resting deeper levels moved to their new place in the ladder at this start (relevel)
         self.resumed = self.requoted = 0  # pairs taken over at this start; windows quoted again (superseded records) since
         self.placed_at: collections.deque = collections.deque(maxlen=SPEED_KEPT)  # (ms, window) of each order Predict accepted (place_pair): the status's 速度 (1.154.57)
         self.fastest = (0, 0)  # ...and the most of them in any one minute since the start, with when (note_speed)
@@ -4692,6 +4699,7 @@ class Controller:
         # still (a changed setting on the control page is such a start). The records, and what the file holds once this has
         # returned, are the same; one saved here twice (an old one given its price, then its cancel time) is written once.
         changed: dict[str, dict] = {}
+        self.relevel()  # 1.154.95: a deeper level whose price and size moved to another place in the ladder: its record moves with it
         try:
             for pair in list(self.ledger.rows.values()):
                 if not pair.get("price") or not pair.get("shares"):  # a record from before 1.128.0: its size and price, read off its orders, kept on it
@@ -4719,6 +4727,66 @@ class Controller:
             rows = list(changed.values())
             for at in range(0, len(rows), ADOPT_CHUNK):
                 self.ledger.save_many(rows[at:at + ADOPT_CHUNK])
+
+    def relevel(self) -> None:
+        """1.154.95 (the owner, a level put into BTC 5-minute's deeper ones: "比如里面我只新添加了一个 其它的不应该取消 直接加上一个新的"):
+        a resting deeper level is judged by its place in the ladder (window#<index>: resumable) — a level put in above it, or one
+        taken out, moved every level after it, and adopt withdrew them all to quote each again: their queue positions lost, every
+        order's final read to wait for, the book empty meanwhile. Here, before adopt judges them, a resting deeper level whose price
+        and size stand in its card's ladder now at another deeper place, and that is resumable there, moves to it: its record to
+        the key of that place (Ledger.rename_many, one transaction), its level, and its attempt to the one after that key's last
+        (its next supersession's name is a new one); a record standing on that key and not moving steps aside first, as a window
+        quoted again does (key@attempt — one not as the settings say is withdrawn by adopt under that name). Moves up go the
+        highest first, moves down the lowest first: a level's order is the ladder's, before and after, so each lands on a key
+        left free. The first level never moves (its key is the window's own). What it moved, counted (relevelled): the status says."""
+        moves: list[tuple[dict, str, int]] = []  # (the pair, its key now, its place now)
+        for pair in list(self.ledger.rows.values()):
+            index = int(pair.get("level") or 0)
+            if not index or pair["phase"] != "active" or pair.get("accounted") or "@" in str(pair.get("slug") or ""):
+                continue
+            ladder = self.settings.levels_for(str(pair.get("key") or ""))
+            price, shares = pair_quote(pair)
+            if index < len(ladder) and float(ladder[index][0]) == price and float(ladder[index][1]) == shares:
+                continue  # where it was: adopt judges it as ever
+            at = next((i for i, (p, q) in enumerate(ladder) if i and float(p) == price and float(q) == shares), None)
+            if at is None:
+                continue  # not in the ladder now: adopt withdraws it
+            pair["level"] = at
+            try:
+                ok = self.resumable(pair)
+            finally:
+                pair["level"] = index
+            if ok:
+                moves.append((pair, f"{window_of(pair)}#{at}", at))
+        targets: dict[str, int] = {}
+        for _, key, _ in moves:
+            targets[key] = targets.get(key, 0) + 1
+        moves = [m for m in moves if targets[m[1]] == 1]  # (two records for one place — never this code's doing: neither moves)
+        moving = {str(pair["slug"]) for pair, _, _ in moves}
+        # (a pair resting on the place as the settings say — the same price twice in one window, never this code's doing: no move there)
+        moves = [m for m in moves if not ((held := self.ledger.rows.get(m[1])) is not None and str(held["slug"]) not in moving
+                                          and held["phase"] == "active" and self.resumable(held))]
+        if not moves:
+            return
+        moving = {str(pair["slug"]) for pair, _, _ in moves}
+        aside: list[tuple[str, str]] = []
+        for _, key, _ in moves:
+            held = self.ledger.rows.get(key)
+            if held is not None and key not in moving:
+                name = f"{key}@{int(held.get('attempt') or 0)}"
+                if name in self.ledger.rows:  # (that attempt's name taken already: the one after the key's last)
+                    held["attempt"] = self.ledger.attempt_after(key)
+                    name = f"{key}@{held['attempt']}"
+                aside.append((key, name))
+        ups = sorted((m for m in moves if m[2] > int(m[0].get("level") or 0)), key=lambda m: -int(m[0].get("level") or 0))
+        downs = sorted((m for m in moves if m[2] < int(m[0].get("level") or 0)), key=lambda m: int(m[0].get("level") or 0))
+        renames = []
+        for pair, key, at in [*ups, *downs]:
+            renames.append((str(pair["slug"]), key))
+            pair.update(level=at, attempt=self.ledger.attempt_after(key))  # (written with the move: rename_many saves the row as it stands)
+        self.ledger.rename_many([*aside, *renames])
+        self.relevelled += len(renames)
+        LOG.info("开盘前预挂：%d 档换到档位表里的新位置（价格份数没变），挂单留着", len(renames))
 
     def supersedable(self, pair: dict, strikes: int | None = None) -> bool:
         """A pair withdrawn before its window — a stop, a pause, a settings change, an external cancel — with the start
@@ -5055,6 +5123,10 @@ class Controller:
             st["found"] += 1
             item = {**c, "slug": key, "window": slug, "level": level, "price": str(price), "shares": str(shares),
                     "attempt": attempts.get(key, 0), "market": market, "read_ms": self.now(), "fresh": fresh, "miss_ms": miss_ms}
+            if fresh and level:  # 1.154.94: a listing's deeper level on the side a moment — every card's first level goes out alone
+                item["deep_wait"] = True
+                self.parked[key] = (self.now() + FRESH_DEEP_WAIT_MS, item)
+                continue
             self.queue.put_nowait((queue_rank(item), key, item))
 
     def keep_details(self, market_id: str, market: dict) -> None:
@@ -6184,6 +6256,7 @@ class Controller:
                 self.queued.discard(slug)
             elif self.now() >= at:
                 del self.parked[slug]
+                c.pop("deep_wait", None)  # (1.154.94: its wait over; held again later, it is held as any other)
                 self.queue.put_nowait((queue_rank(c), c["slug"], c))
 
     async def account_loop(self) -> None:
@@ -6948,7 +7021,8 @@ class Controller:
             parts.append(f"挂上时距开场中位 {leads[len(leads) // 2]:.0f} 分钟（最长 {leads[-1]:.0f}；{len(placed)} 场）"
                          + ("，贴着提前范围：Predict 可能发布得更早，可调大 PREOPEN_AHEAD_MINUTES"
                             if self.settings.ahead_minutes < 1440 and leads[-1] >= self.settings.ahead_minutes - 15 else ""))
-        quick = [p for p in rows if p.get("seen_ms") and p.get("placed_ms") and p.get("created_ms")][-20:]
+        # (1.154.94: the first levels — a listing's deeper ones wait FRESH_DEEP_WAIT_MS on purpose: not the queue position's)
+        quick = [p for p in rows if p.get("seen_ms") and p.get("placed_ms") and p.get("created_ms") and not int(p.get("level") or 0)][-20:]
         # 1.154.63: a listing found while this start's first account snapshot was still being read waited for it (hold) — 11-26
         # 16:25:54, the settings saved twice and the bot deployed within minutes, each a start and a first read of 188 pages
         # (52 s): 发现→挂上 read 27.1 s for the listing that fell in one, the first after 2.5 s ones. Said apart, not in the median
@@ -7080,6 +7154,7 @@ class Controller:
         listed = ("没选卡：不挂新场次（控制台“预挂哪几张卡”一键全关；再点亮一张就恢复）" if not self.settings.markets
                   else "已发布到 " + until(self.listed_until_ms) + (f"，挂到 {hms(max(quoted_to.values()))}" if quoted_to else "") if len(self.settings.markets) == 1
                   else "各卡：" + "；".join(reach(key) for key in sorted(self.settings.markets)))
+        held = sum(1 for _, c in self.parked.values() if not c.get("deep_wait"))  # (1.154.94: a listing's deeper levels' seconds apart)
         return (f"开盘前自动预挂：{state}\n" + (bulk + "\n" if busy else "") +
                 f"{' / '.join(sorted(self.settings.markets)) or '没选卡'}：两边各 {levels_text(self.settings)}；"
                 f"扫描 {self.settings.poll:g} 秒，"
@@ -7098,8 +7173,11 @@ class Controller:
                 f"已记录 {len(self.ledger.windows)} 场、{total} 条（{resting} 条挂着，{cleared} 条已结清）"
                 + (f"；挂着的里面 {early} 条是改设置前签的，到期时间签在单里改不了：它们最晚在原来签的到期时间离场（比现在的设置早），排队位置保留，新挂的按现在的设置" if early else "")
                 + (f"，另有 {self.ledger.archived_count} 条已归档（结束超过 {ARCHIVE_AFTER_MS // core.DAY_MS} 天、已撤且没成交的；复盘页照常统计）" if self.ledger.archived_count else "") + "，"
-                f"队列 {self.queue.qsize() + len(self.parked)} 场" + (f"（{len(self.parked)} 场在等，见暂不新挂）" if self.parked else "") + f"；{listed}"
-                + (f"；本次启动接管 {self.resumed} 场" if self.resumed else "") + (f"；重新报价 {self.requoted} 场" if self.requoted else "") + "\n"
+                f"队列 {self.queue.qsize() + len(self.parked)} 场" + (f"（{held} 场在等，见暂不新挂）" if held else "")
+                + (f"（{len(self.parked) - held} 档是刚发布场次的深档，第 1 档先挂，{FRESH_DEEP_WAIT_MS // 1000} 秒后再挂）" if len(self.parked) > held else "") + f"；{listed}"
+                + (f"；本次启动接管 {self.resumed} 场" if self.resumed else "")
+                + (f"（其中 {self.relevelled} 档在档位表里换了位置、价格份数没变：挂单留着，排队位置不丢）" if self.relevelled else "")
+                + (f"；重新报价 {self.requoted} 场" if self.requoted else "") + "\n"
                 f"预留 {reserved:.2f}U{f' / 限额 {self.settings.max_open_usd:g}U' if self.settings.max_open_usd else '，不设上限'}（本模式自己的账：Predict 不锁定挂单资金，和原策略的持仓+挂单上限各算各的；撤掉的场次在撤单 {LATE_FILL_MS // 1000} 秒后读到一份没成交才释放）"
                 + (f"\n已发布未挂：{windows_left} 场 {pairs_left} 档，约 {usd_left:.0f}U" + (f"；预挂资金上限调到 {reserved + usd_left:.0f}U 以上可全部挂上" if self.settings.max_open_usd else "，新发布的先挂，其余按开场先后补挂中") if pairs_left else "")
                 + self.room_line()

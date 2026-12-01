@@ -2055,6 +2055,8 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((s.levels_for("BTC-5M"), s.levels_for("BTC-15M"), s.levels_for("ETH-5M")),
                          (((D("0.47"), D("5")), (D("0.43"), D("40"))), ((D("0.49"), D("10")), (D("0.48"), D("20"))), s.levels))
         await ctl.discover()
+        clock.ms += p.FRESH_DEEP_WAIT_MS  # (1.154.94: the listing's deeper levels on the side a moment)
+        ctl.unpark()
         queued = sorted((c["slug"].split("-")[2], c["level"], c["price"], c["shares"]) for c in (ctl.queue.get_nowait()[2] for _ in range(ctl.queue.qsize())))
         self.assertEqual(queued, [("15m", 0, "0.49", "10"), ("15m", 1, "0.48", "20"), ("5m", 0, "0.47", "5"), ("5m", 1, "0.43", "40")])
         bare = p.candidate(rows[0], NOW, ctl.owner.config, s)  # a candidate with no level's figures: its card's first level
@@ -2089,7 +2091,7 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
             await self.finish(third)
         # checked as the general ladder is; empty = the general one; the control page carries it
         base = {"TELEGRAM_BOT_TOKEN": "offline", "PREOPEN_15M": "on", "LIVE": "on", "PREDICT_PRIVATE_KEY": "a" * 64}
-        for bad in ("47", "47x10,47x5", "40x10,43x10", "51x10", "47x501", "1x50", ",".join(f"{49 - i}x10" for i in range(9))):
+        for bad in ("47", "47x10,47x5", "40x10,43x10", "51x10", "47x501", "1x50", ",".join(f"{49 - i}x10" for i in range(17))):  # (1.154.96: 17, past 16)
             with self.assertRaises(ValueError, msg=bad):
                 m.Config.from_env({**base, "PREOPEN_BTC5_LEVELS": bad})
         self.assertEqual(m.Config.from_env({**base, "PREOPEN_BTC5_LEVELS": " 47×10，43x40 "}).preopen.btc5_levels, ((D("0.47"), D("10")), (D("0.43"), D("40"))))
@@ -2134,7 +2136,7 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         # minimum, a price or a size out of range, too many levels
         for bad in ({"PREOPEN_BTC5_PRICE_CENTS": "43"}, {"PREOPEN_BTC5_PRICE_CENTS": "40"}, {"PREOPEN_BTC5_PRICE_CENTS": "51"}, {"PREOPEN_BTC5_PRICE_CENTS": "-1"},
                     {"PREOPEN_BTC5_SHARES": "501"}, {"PREOPEN_BTC5_SHARES": "2"}, {"PREOPEN_BTC5_DEEP_LEVELS": "47x10"}, {"PREOPEN_BTC5_DEEP_LEVELS": "43"},
-                    {"PREOPEN_BTC5_DEEP_LEVELS": ",".join(f"{46 - i}x10" for i in range(8))}):
+                    {"PREOPEN_BTC5_DEEP_LEVELS": ",".join(f"{46 - i}x10" for i in range(16))}):  # (1.154.96: 17 with the first, past 16)
             with self.assertRaises(ValueError, msg=str(bad)) as caught:
                 m.Config.from_env({**base, **bad})
             if "PREOPEN_BTC5_DEEP_LEVELS" not in bad or bad["PREOPEN_BTC5_DEEP_LEVELS"] != "43":
@@ -2172,6 +2174,8 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         env = {"PREOPEN_MARKETS": "btc5,btc", "PREOPEN_AHEAD_MINUTES": "120", "PREOPEN_PRICE_CENTS": "47", "PREOPEN_SHARES": "30", "PREOPEN_LEVELS": "43x160"}
         ctl, api, clock = controller(rows, **env, PREOPEN_BTC5_SHARES="60")
         await ctl.discover()
+        clock.ms += p.FRESH_DEEP_WAIT_MS  # (1.154.94: the listing's deeper levels on the side a moment)
+        ctl.unpark()
         queued = sorted((c["slug"].split("-")[2], c["level"], c["price"], c["shares"]) for c in (ctl.queue.get_nowait()[2] for _ in range(ctl.queue.qsize())))
         self.assertEqual(queued, [("15m", 0, "0.47", "30"), ("15m", 1, "0.43", "160"), ("5m", 0, "0.47", "60"), ("5m", 1, "0.43", "160")])
         self.assertIn("BTC 5 分钟自己的档位：两边各 47.0¢×60 份、43.0¢×160 份", ctl.status())
@@ -3141,7 +3145,9 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((s.levels, s.deep_ahead_minutes, s.price, s.shares), (((m.D("0.49"), m.D("10")), (m.D("0.48"), m.D("20")), (m.D("0.47"), m.D("40"))), 120, m.D("0.49"), m.D("10")))
         self.assertEqual((on().levels, on().deep_ahead_minutes, on(PREOPEN_LEVELS="48x20").deep_ahead_minutes), (((m.D("0.49"), m.D("10")),), 1440, 1440))
         self.assertEqual(len(on(PREOPEN_LEVELS="48x10,47x20,46x40,43x40,40x40").levels), 6, "1.139.1: up to eight levels")
-        for bad in ("49x10", "48x20,48x10", "abc", "48x20,47x20,46x20,45x20,44x20,43x20,42x20,41x20", "48x1", "60x5"):
+        sixteen = ",".join(f"{48 - i}x20" for i in range(15))  # 1.154.96: up to sixteen, the first level among them
+        self.assertEqual(len(on(PREOPEN_LEVELS=sixteen).levels), 16)
+        for bad in ("49x10", "48x20,48x10", "abc", sixteen + ",33x20", "48x1", "60x5"):
             with self.assertRaises(ValueError, msg=bad):
                 on(PREOPEN_LEVELS=bad)
         with self.assertRaises(ValueError):
@@ -3153,6 +3159,11 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
             rows = [market(at=NOW + 15 * 60_000, mid=1), market(at=NOW + 45 * 60_000, mid=2)]
             ctl, api, clock = controller(rows, PREOPEN_LEVELS="48x20,47x40", PREOPEN_DEEP_AHEAD_MINUTES="30", PREOPEN_MARKETS="btc", PREOPEN_SHARES="10", **db)
             await ctl.discover()
+            # 1.154.94: the listing's deeper levels wait on the side a moment, the first levels going out alone meanwhile
+            self.assertEqual({k for k, (_, c) in ctl.parked.items() if c.get("deep_wait")}, {rows[0]["categorySlug"] + "#1", rows[0]["categorySlug"] + "#2"})
+            self.assertEqual(ctl.queue.qsize(), 2)
+            clock.ms += p.FRESH_DEEP_WAIT_MS
+            ctl.unpark()
             keys = [ctl.queue.get_nowait()[2] for _ in range(ctl.queue.qsize())]
             near, far = rows[0]["categorySlug"], rows[1]["categorySlug"]
             self.assertEqual([(c["slug"], c["level"], c["price"], c["shares"]) for c in keys],
