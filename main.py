@@ -56,7 +56,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.3"
+VERSION = "1.155.5"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -577,8 +577,13 @@ PREOPEN_NO_DEEP = frozenset({"none", "无", "不挂"})  # PREOPEN_BTC5_DEEP_LEVE
 # 1.154.75 (the user: "给ETH 5分钟 15分钟 预挂 加个单独的选项"): the cards with settings of their own — BTC 5-minute's (PREOPEN_BTC5_*,
 # 1.152.0 / 1.154.56) and now ETH 5- and 15-minute's (PREOPEN_ETH5_*, PREOPEN_ETH15_*): (card key, the variables' stem, the card's
 # name, its group on the control page). Each the same seven: the first level's price and shares, the deeper levels, the cancel
-# time, the signed expiry, the entry cut-off, the horizon — 0 / empty = every card's
-PREOPEN_OWN = (("BTC-5M", "BTC5", "BTC 5 分钟", "预挂5"), ("ETH-5M", "ETH5", "ETH 5 分钟", "预挂E5"), ("ETH-15M", "ETH15", "ETH 15 分钟", "预挂E15"))
+# time, the signed expiry, the entry cut-off, the horizon — 0 / empty = every card's.
+# 1.155.5 (the owner: "BNB 5分钟 和BNB 15分钟 BTC15分钟也加个单独的 跟ETH一样"): BTC 15-minute's (PREOPEN_BTC15_*) and BNB 5- and
+# 15-minute's (PREOPEN_BNB5_*, PREOPEN_BNB15_*) — the same seven, read, checked and shown as ETH's are. In the page's order: a
+# coin's five minutes, then its fifteen
+PREOPEN_OWN = (("BTC-5M", "BTC5", "BTC 5 分钟", "预挂5"), ("BTC-15M", "BTC15", "BTC 15 分钟", "预挂15"),
+               ("ETH-5M", "ETH5", "ETH 5 分钟", "预挂E5"), ("ETH-15M", "ETH15", "ETH 15 分钟", "预挂E15"),
+               ("BNB-5M", "BNB5", "BNB 5 分钟", "预挂B5"), ("BNB-15M", "BNB15", "BNB 15 分钟", "预挂B15"))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -639,11 +644,16 @@ class PreopenSettings:
     weekend_mode: str = "on"
     weekend_pick: frozenset | None = None
     balance_cap: bool = True   # PREOPEN_BALANCE_CAP (1.154.83): a market's bids kept within the USDT balance — a level past it held back, placed once there is room (preopen.room_problem)
+    # 1.155.4 (the owner: "可以选择新的市场才生效，旧的保持原样的 这样就不用全部重新挂了"): on = a resting pair that differs from the settings only in
+    # what is signed into its orders — its price, its size, its place in the ladder, an expiry later than they say now — is not withdrawn
+    # to be quoted again: it rests as placed until its window, and the settings hold for what is placed from now on (preopen.differs)
+    keep_placed: bool = False  # PREOPEN_KEEP_PLACED
     db: str = ""
     # 1.152.0: BTC 5-minute's own timing (PREOPEN_BTC5_*), each 0 = the general one above — a five-minute window's cancel, expiry,
     # entry cut-off and horizon need not be a day card's or a quarter hour's (timing). 1.154.37 / 1.154.56: its own ladder — the whole
     # of it typed out at once (PREOPEN_BTC5_LEVELS), then its first level and its deeper ones each by itself (levels_for).
-    # 1.154.75: one table of the cards' own (PREOPEN_OWN: BTC 5-minute's, ETH 5- and 15-minute's) — (card key, PreopenOwn) each card
+    # 1.154.75: one table of the cards' own (PREOPEN_OWN: BTC 5-minute's, ETH 5- and 15-minute's; 1.155.5: BTC 15-minute's, BNB 5- and
+    # 15-minute's) — (card key, PreopenOwn) each card
     # with anything of its own; BTC 5-minute's are still read by their old names (btc5_*)
     own: tuple = ()
 
@@ -667,7 +677,8 @@ class PreopenSettings:
 
     def timing(self, key: str) -> "PreopenSettings":
         """The settings a card's windows are timed by (1.152.0): for a card with timing of its own (PREOPEN_OWN — BTC 5-minute's,
-        1.154.75 ETH 5- and 15-minute's) its own cancel, expiry, entry cut-off and horizon where set, each else the general one;
+        1.154.75 ETH 5- and 15-minute's, 1.155.5 BTC 15-minute's and BNB's two) its own cancel, expiry, entry cut-off and horizon where
+        set, each else the general one;
         for every other card these settings as they are."""
         own = self.own_of(key)
         if not own.timed:
@@ -729,6 +740,7 @@ class PreopenSettings:
         weekend = weekend_mode != "off" and (only is None or bool(only))  # (none picked, or btc and no BTC card picked: no card on the weekend)
         weekend_only = only if weekend and only is not None else frozenset()
         balance_cap = str(e.get("PREOPEN_BALANCE_CAP", "on")).strip().lower() != "off"  # 1.154.83
+        keep_placed = str(e.get("PREOPEN_KEEP_PLACED", "off")).strip().lower() == "on"  # 1.155.4
         app_auto = str(e.get("PREOPEN_APP_AUTO", "on")).strip().lower() != "off"
         try:
             app = [int(str(e.get(name, "0")).strip() or 0) for name in ("PREOPEN_APP_TRADING_PER_MIN", "PREOPEN_APP_GENERAL_PER_MIN")]
@@ -755,7 +767,7 @@ class PreopenSettings:
                     or any(rungs[i][0] <= rungs[i + 1][0] for i in range(len(rungs) - 1)))
         levels = [(cents, shares), *ladder("PREOPEN_LEVELS", "48x20,47x40（第一档是 PREOPEN_PRICE_CENTS × PREOPEN_SHARES）")]
         own_ladders = {}  # card key -> (its ladder, () = every card's; first price ¢; first shares; deeper levels, None = every card's; the whole one)
-        for key, stem, name, _ in PREOPEN_OWN:  # 1.154.75: BTC 5-minute's, ETH 5- and 15-minute's alike
+        for key, stem, name, _ in PREOPEN_OWN:  # 1.154.75: BTC 5-minute's, ETH 5- and 15-minute's alike (1.155.5: every card of the table)
             whole = ladder(f"PREOPEN_{stem}_LEVELS", "47x10,43x40（第一档在前；空 = 跟所有卡一样）") if stem == "BTC5" else []  # (1.154.37's, BTC 5-minute's alone)
             if whole and bad_ladder(whole):
                 raise ValueError(f"PREOPEN_{stem}_LEVELS（{name}自己的价格档位，含第一档）至多 {PREOPEN_MAX_LEVELS} 档，每档价格 1～50¢、份数 1～500、"
@@ -808,7 +820,7 @@ class PreopenSettings:
                 own.append((key, item))
         return cls(enabled, poll=poll, cancel_seconds=cancel, expiry_seconds=expiry, entry_seconds=entry, ahead_minutes=ahead, max_open_usd=cap,
                    price=price, shares=D(shares), markets=markets, exclusive=exclusive, weekend=weekend, weekend_only=weekend_only,
-                   weekend_mode=weekend_mode, weekend_pick=weekend_pick, balance_cap=balance_cap, db=cls.db_of(e),
+                   weekend_mode=weekend_mode, weekend_pick=weekend_pick, balance_cap=balance_cap, keep_placed=keep_placed, db=cls.db_of(e),
                    levels=tuple((D(c) / 100, D(s)) for c, s in levels), deep_ahead_minutes=deep, limit_gap_pct=limit_gap, open_quiet_minutes=open_quiet,
                    app_trading=app[0], app_general=app[1], app_auto=app_auto, own=tuple(own))
 
@@ -950,17 +962,19 @@ class RuleSettings:
                    tuple(live.items()), lead, tail == "on")
 
 
-def preopen_own_keys(stem: str, name: str) -> tuple[tuple[str, str, str], ...]:
-    """A card's own pre-open settings on the control page (1.154.75: ETH 5- and 15-minute's, as BTC 5-minute's — PREOPEN_OWN)."""
-    only = f"只管 {name}卡（1.154.75）"
+def preopen_own_keys(stem: str, name: str, since: str = "1.154.75") -> tuple[tuple[str, str, str], ...]:
+    """A card's own pre-open settings on the control page (1.154.75: ETH 5- and 15-minute's, as BTC 5-minute's — PREOPEN_OWN;
+    1.155.5: BTC 15-minute's and BNB 5- and 15-minute's). ``since``: the version its hints name."""
+    only = f"只管 {name}卡（{since}）"
     return ((f"PREOPEN_{stem}_PRICE_CENTS", f"{name}：第一档价格（¢）", f"{only}；0 = 跟所有卡一样（上面的“预挂价格”）。1～50：{name}每场两边的第一档按这个价挂；"
              f"要比它后面的档位高——后面的档默认跟所有卡的一样，第一档调低到不比它们高时，把下面“更深的价格档位”也单独填上。改了只撤、重挂{name}第一档的单，别的卡不动"),
             (f"PREOPEN_{stem}_SHARES", f"{name}：第一档每边份数", f"{only}；0 = 跟所有卡一样（上面的“预挂每边份数”）。1～500，每边不少于 $1。改了只撤、重挂{name}第一档的单"),
             (f"PREOPEN_{stem}_DEEP_LEVELS", f"{name}：更深的价格档位", f"{only}；第 2 档起，价格x份数、逗号分隔、价格逐档递减，如 43x40,40x80。留空 = 跟所有卡一样"
              f"（上面的“更深的价格档位”）；none = {name}只挂第一档。改了只撤、重挂{name}有变化的那几档"),
             (f"PREOPEN_{stem}_CANCEL_SECONDS", f"{name}：开场前几秒撤单", f"{only}；0 = 跟上面所有卡的一样。至少比它自己的到期多 5 秒、至多 900；"
-             f"调到 60 秒以上时“距开场不足几秒不再新挂”要比它多 60 秒（所有卡的默认是 180）"),
-            (f"PREOPEN_{stem}_EXPIRY_SECONDS", f"{name}：签名开场前几秒到期", f"{only}；0 = 跟上面所有卡的一样。5～600：撤单发不出去时的兜底，到期后不再撮合"),
+             f"调到 60 秒以上时“距开场不足几秒不再新挂”要比它多 60 秒（所有卡的默认是 180）。改了不撤已挂的单：它们按新的撤单时间、或自己签的到期时间（哪个早按哪个）离场"),
+            (f"PREOPEN_{stem}_EXPIRY_SECONDS", f"{name}：签名开场前几秒到期", f"{only}；0 = 跟上面所有卡的一样。5～600：撤单发不出去时的兜底，到期后不再撮合。"
+             f"改小不撤已挂的单；改大会把{name}已挂的单撤掉重签重挂——“改设置只对新挂的生效”开着时不撤，已挂的按原来签的时间到期（1.155.4）"),
             (f"PREOPEN_{stem}_ENTRY_SECONDS", f"{name}：距开场不足几秒不再新挂", f"{only}；0 = 跟上面所有卡的一样。至少比它自己的撤单时间多 60 秒、至多 3600"),
             (f"PREOPEN_{stem}_AHEAD_MINUTES", f"{name}：只挂几分钟内开始的场次", f"{only}；0 = 跟上面所有卡的一样。3～1440；1440 = 挂满：Predict 发布的场次全部挂上"))
 
@@ -980,7 +994,7 @@ def preopen_own_forms(stem: str, group: str) -> dict[str, dict]:
 
 
 def preopen_own_values(settings: "PreopenSettings", plain: Callable[[float], str]) -> dict[str, str]:
-    """What is in force of ETH 5- and 15-minute's own settings, as the control page shows it (Bot.control_value)."""
+    """What is in force of each card's own settings (PREOPEN_OWN, BTC 5-minute's apart), as the control page shows it (Bot.control_value)."""
     out: dict[str, str] = {}
     for key, stem, _, _ in PREOPEN_OWN:
         if stem == "BTC5":
@@ -1094,6 +1108,14 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
      "比如周末只挂 BTC 5分和 BTC 15分：先点“一键全关”，再点亮 BTC 和 BTC 5分。只有在上面“预挂哪几张卡”里也点亮的卡才会挂；“周末也挂”选 btc 时只算这里点亮的 BTC 卡，选 off 时这里不起作用。"
      "周末里没点亮的卡不挂新场次、已挂的按“设置不同”撤掉（不算再报价次数），周一 08:00 起照常（1.154.87）"),
     ("PREOPEN_BALANCE_CAP", "一场挂单不超过余额", "开 = 同一场（一个市场）这个模式两边所有档的挂单合计不超过账户里的 USDT 余额：再挂一档会超过的，这一档先不挂，每分钟看一次、余额够了再挂，靠近市场价的档先挂（Predict 会作废同一场超过余额的挂单，作废满 5 次这一场的这一档就不再挂）；被 Predict 作废时这一场超过余额的不算次数。关 = 照挂（超过余额的由 Predict 作废）。1.154.83"),
+    ("PREOPEN_KEEP_PLACED", "改设置只对新挂的生效", "关（默认）= 改了某一档的价格或份数、去掉某一档、或把“签名开场前几秒到期”改大，已挂的单里跟新设置不一样的那些会撤掉、按新设置重挂"
+     "（排队位置丢掉，一天的场次全部挂回要几个小时）。开 = 这些已挂的单一张都不撤：按挂出去时的价格、份数和签的到期时间留到开场前，新设置只管之后新挂的单；"
+     "还挂着这种旧单的场次整场保持原样、不往里补新档（不会新旧叠在一起），等这些场次开场后（最多一天）挂着的就都是新设置了。"
+     "三点注意：① “开场前几秒撤单”不受这项影响——撤单时间不签在单里，改了本来就不用重挂，已挂的单也按新的时间撤；"
+     "② 只是在档位表里多加一档（别的档没变）时，已挂的场次直接补上这一档，开着关着都一样；"
+     "③ 关掉一张卡、周末不挂、开盘后头几分钟不挂这些“这场不该挂”的照样撤。"
+     "把份数改小、去掉亏钱的档这类为了少亏的改动，想马上生效就让这项关着：开着的话旧的大单要一直挂到各自开场；把这项从开改回关，留着的旧单会马上撤掉、按现在的设置重挂。"
+     "/preopen 写着还有多少条按旧设置留着。1.155.4"),
     ("PREOPEN_SHARES", "预挂每边份数", "1～500：每场每边各挂这么多份（默认 10），每边不少于 $1"),
     ("PREOPEN_PRICE_CENTS", "预挂价格（¢）", "1～50：涨跌两边都按这个价挂买单（默认 49）"),
     ("PREOPEN_LEVELS", "更深的价格档位", "第 2 档起，价格x份数、逗号分隔、价格逐档递减、最多再 15 档，如 48x20,47x40：每场每边在第一档之下再挂这些买单，每档一条记录；空 = 只挂第一档"),
@@ -1105,20 +1127,23 @@ CONTROL_KEYS: tuple[tuple[str, str, str], ...] = (
      "或自己签名的到期时间（哪个早按哪个）离场"),
     ("PREOPEN_EXPIRY_SECONDS", "签名开场前几秒到期", "5～600：撤单发不出去时的兜底，到期后不再撮合（默认 10）。到期时间签在订单里、改不了："
      "把它改小（更靠近开场）不撤已挂的单，它们按原来签的时间到期，新挂的才按新值（1.154.54）；把它改大（离开场更远）会把已挂的单全部撤掉重签重挂——"
-     "排队位置会丢，一天的场次全部挂回要几个小时（/preopen 的“撤后待核对”写着进度）"),
+     "排队位置会丢，一天的场次全部挂回要几个小时（/preopen 的“撤后待核对”写着进度）；“改设置只对新挂的生效”开着时不撤，已挂的按原来签的时间到期（1.155.4）"),
     ("PREOPEN_ENTRY_SECONDS", "距开场不足几秒不再新挂", "至少比撤单时间多 60 秒、至多 3600（默认 180）"),
     ("PREOPEN_BTC5_PRICE_CENTS", "BTC 5 分钟：第一档价格（¢）", "只管 BTC 5 分钟卡（1.154.56）；0 = 跟所有卡一样（上面的“预挂价格”）。1～50：BTC 5 分钟每场两边的第一档按这个价挂；"
      "要比它后面的档位高——后面的档默认跟所有卡的一样，第一档调低到不比它们高时，把下面“更深的价格档位”也单独填上。改了只撤、重挂 BTC 5 分钟第一档的单（几分钟，离开场近的先回来），别的卡不动"),
     ("PREOPEN_BTC5_SHARES", "BTC 5 分钟：第一档每边份数", "只管 BTC 5 分钟卡（1.154.56）；0 = 跟所有卡一样（上面的“预挂每边份数”）。1～500，每边不少于 $1。改了只撤、重挂 BTC 5 分钟第一档的单"),
     ("PREOPEN_BTC5_DEEP_LEVELS", "BTC 5 分钟：更深的价格档位", "只管 BTC 5 分钟卡（1.154.56）；第 2 档起，价格x份数、逗号分隔、价格逐档递减，如 43x40,40x80。留空 = 跟所有卡一样（上面的“更深的价格档位”）；"
      "none = BTC 5 分钟只挂第一档。改了只撤、重挂 BTC 5 分钟有变化的那几档"),
-    ("PREOPEN_BTC5_CANCEL_SECONDS", "BTC 5 分钟：开场前几秒撤单", "只管 BTC 5 分钟卡（1.152.0）；0 = 跟上面所有卡的一样。至少比它自己的到期多 5 秒、至多 900"),
-    ("PREOPEN_BTC5_EXPIRY_SECONDS", "BTC 5 分钟：签名开场前几秒到期", "只管 BTC 5 分钟卡；0 = 跟上面所有卡的一样。5～600：撤单发不出去时的兜底，到期后不再撮合"),
+    ("PREOPEN_BTC5_CANCEL_SECONDS", "BTC 5 分钟：开场前几秒撤单", "只管 BTC 5 分钟卡（1.152.0）；0 = 跟上面所有卡的一样。至少比它自己的到期多 5 秒、至多 900。"
+     "改了不撤已挂的单：它们按新的撤单时间、或自己签的到期时间（哪个早按哪个）离场"),
+    ("PREOPEN_BTC5_EXPIRY_SECONDS", "BTC 5 分钟：签名开场前几秒到期", "只管 BTC 5 分钟卡；0 = 跟上面所有卡的一样。5～600：撤单发不出去时的兜底，到期后不再撮合。"
+     "改小不撤已挂的单；改大会把 BTC 5 分钟已挂的单撤掉重签重挂——“改设置只对新挂的生效”开着时不撤，已挂的按原来签的时间到期（1.155.4）"),
     ("PREOPEN_BTC5_ENTRY_SECONDS", "BTC 5 分钟：距开场不足几秒不再新挂", "只管 BTC 5 分钟卡；0 = 跟上面所有卡的一样。至少比它自己的撤单时间多 60 秒、至多 3600"),
     ("PREOPEN_BTC5_AHEAD_MINUTES", "BTC 5 分钟：只挂几分钟内开始的场次", "只管 BTC 5 分钟卡；0 = 跟上面所有卡的一样。1440 = 挂满：Predict 发布的场次全部挂上，"
      "新场次一发布就挂（0.5 秒内），排在 49¢ 买单队伍最前面；24 小时最多 288 场，每场两边各 49¢ × 每次份数，预挂资金上限不够时最晚发布的几场挂不上（预挂状态写“已发布未挂”）。"
      "3～1440：调小就只挂快开场的几场，少占资金、少读接口，但新场次要等进了范围才挂，排在先挂的人后面"),
     *preopen_own_keys("ETH5", "ETH 5 分钟"), *preopen_own_keys("ETH15", "ETH 15 分钟"),  # 1.154.75
+    *preopen_own_keys("BTC15", "BTC 15 分钟", "1.155.5"), *preopen_own_keys("BNB5", "BNB 5 分钟", "1.155.5"), *preopen_own_keys("BNB15", "BNB 15 分钟", "1.155.5"),
     ("PREOPEN_BTC5_LEVELS", "BTC 5 分钟：整串价格档位（旧写法）", "1.154.37 的写法，留着兼容：价格x份数、逗号分隔、第一档在前，如 47x10,43x40，一次把 BTC 5 分钟的所有档写全；空 = 不用。"
      "1.154.56 起用“开盘前预挂 · BTC 5 分钟”那一组里的“第一档价格”“第一档每边份数”“更深的价格档位”分开填就行——那三项填了的，盖在这里的整串之上"),
     ("PREOPEN_APP_TRADING_PER_MIN", "Predict 限额：Trading（每分钟）", "照抄 Predict 开发者后台 → 预挂那把 Key 所在的 App → Rate limits 页上 “Trading … requests per minute” 的数（比如 5000、2000）；"
@@ -14212,6 +14237,7 @@ CONTROL_FORMS: dict[str, dict] = {
     "PREOPEN_MARKETS": {"kind": "multi", "group": "预挂", "none": "none", "options": [["btc", "BTC"], ["eth", "ETH"], ["bnb", "BNB"], ["btc5", "BTC 5分"], ["eth5", "ETH 5分"], ["bnb5", "BNB 5分"], ["btc1h", "BTC 小时"], ["eth1h", "ETH 小时"], ["bnb1h", "BNB 小时"], ["btc1d", "BTC 日"], ["eth1d", "ETH 日"], ["bnb1d", "BNB 日"], ["xau", "黄金"], ["cl", "原油"], ["skhynix", "SK 海力士"], ["unitree", "宇树"], ["zhipu", "智谱"], ["mu", "美光"], ["sndk", "闪迪"], ["avgo", "博通"], ["spcx", "SPCX"], ["nvda", "英伟达"], ["googl", "谷歌"], ["meta", "Meta"], ["tsm", "台积电"], ["amzn", "亚马逊"], ["qqq", "纳指ETF"], ["spy", "标普ETF"], ["msft", "微软"]]},  # 1.130.7: pick the cards one by one; 1.134.0: 黄金、原油、智谱; 1.135.0: 美股 12 张; 1.136.0: "none" = the page's 一键全关
     "PREOPEN_WEEKEND": {"kind": "choice", "group": "预挂", "options": [["on", "on 周末照挂"], ["btc", "btc 周末只挂 BTC"], ["off", "off 周末不挂"]]},  # (btc: 1.154.86)
     "PREOPEN_BALANCE_CAP": {"kind": "choice", "group": "预挂", "options": [["on", "on 不超过余额"], ["off", "off 照挂"]]},  # 1.154.83
+    "PREOPEN_KEEP_PLACED": {"kind": "choice", "group": "预挂", "options": [["off", "off 不一样的撤掉重挂"], ["on", "on 已挂的不动，新挂的按新设置"]]},  # 1.155.4
     "PREOPEN_APP_AUTO": {"kind": "choice", "group": "预挂", "options": [["on", "on 自动（照 Predict 报的）"], ["off", "off 不自动"]]},  # 1.154.64
     "PREDICT_RATE_AUTO": {"kind": "choice", "group": "预挂", "options": [["on", "on 按各自报的限额"], ["off", "off 都按 220"]]},  # 1.154.66
     "PREOPEN_EXCLUSIVE": {"kind": "choice", "group": "预挂", "options": [["off", "off 两边同时跑"], ["on", "on 预挂时原策略不开新仓"]]},
@@ -14236,6 +14262,7 @@ CONTROL_FORMS: dict[str, dict] = {
     "PREOPEN_BTC5_AHEAD_MINUTES": {"kind": "number", "group": "预挂5", "presets": ["0", "30", "60", "120", "240", "1440"], "unit": "分钟", "zero": "跟所有卡一样",
                                    "captions": {"1440": "挂满：一发布就挂"}},  # 1.152.2: every listed window, each placed the moment it is listed
     **preopen_own_forms("ETH5", "预挂E5"), **preopen_own_forms("ETH15", "预挂E15"),  # 1.154.75: ETH 5- and 15-minute's own, each a group
+    **preopen_own_forms("BTC15", "预挂15"), **preopen_own_forms("BNB5", "预挂B5"), **preopen_own_forms("BNB15", "预挂B15"),  # 1.155.5: BTC 15-minute's, BNB 5- and 15-minute's
     "PREOPEN_BTC5_LEVELS": {"kind": "text", "group": "高级", "presets": ["", "47x10", "47x10,43x40", "47x20,43x80,40x80", "47x30,43x160,40x160,37x160"], "unit": "",
                             "empty": "不用"},  # 1.154.37; 1.154.56: the older way, among the advanced ones
     "PREOPEN_APP_TRADING_PER_MIN": {"kind": "number", "group": "预挂", "presets": ["0", "2000", "5000", "6000"], "unit": "次/分钟", "zero": "不填"},  # 1.154.60
@@ -18684,7 +18711,7 @@ function poDiag(r,span,fold){  // under a pre-open line of 按市场 (1.151.0): 
     table(["如果开场前多久撤单","还会成交的记录","它们的盈亏","避开的盈亏","时刻不详（当时撤单后才读到）"],cs.cuts.map(x=>[x.label,x.n,poPn(x.pnl),poPn(x.avoided),lateCell(x)])),
     hint("每一边的成交按第一次看到的时刻算：早于撤单时间的照样成交，其余的避开（一场两边都成交、另一边来得晚的，提前撤就只剩先成交的那一边）；不早于当时撤单时间的几档照实际算——那些成交在当时的撤单下照样发生；"
       +"当时撤单后才读到的成交时刻不详，单列在最后一栏，不算避开，也不参与比较。靠近开场的几档会偏乐观（成交时刻看到得晚）；1.154.82 之前的成交只记了每张单第一次成交的时刻，后来补的份数按那一刻算。"
-      +"这张卡的撤单时间在控制台单独设（BTC 5 分钟、ETH 5 分钟、ETH 15 分钟各有一组）。"));
+      +"这张卡的撤单时间在控制台单独设（BTC、ETH、BNB 的 5 分钟和 15 分钟卡各有一组）。"));
   kids.push($("div","sub","按方向（一场的涨、跌是两张单）"),table(["方向","挂出","有成交","成交份数","成交额","已结算","盈亏"],(d.sides||[]).map(x=>[x.name,x.records,x.filled_windows||"—",num(x.filled),usd(x.volume),poWl(x),x.settled?poPn(x.pnl):"—"]),{first:["盈亏","已结算"]}));
   if((d.levels||[]).length)kids.push($("div","sub","按价格档：预期（按五五开）对实际"),poLevels(d.levels));  // 1.154.34: the EV columns
   kids.push(hint("怎么看：只成交一边时成交那边赢不到一半、偏离低于 −2σ，就是被知道方向的人挑着吃（逆向选择），不是运气；亏损挤在某几个开始时间，或者越早成交越亏，多半是那几个钟点标的休市、刚开盘或有固定的消息。两边都成交的场次，配成对的份数两边对冲，每对稳赚 1 − 两边价格；两边份数不等时多出的那几份是单边押注，算进只成交一边，按份数看赢了多少。",
@@ -19843,7 +19870,7 @@ async function switchMode(v){if(!data||!data.live||v===data.live.mode)return;
   const q={on:"切到 LIVE=on 后，模拟交易的每个决定都会在 Predict 真实下单。继续？",off:"切到 LIVE=off 会撤掉未成交的真实挂单并回到只记账（已有持仓继续跟踪到结算）。继续？",pause:"切到 LIVE=pause：登录 Predict、可自检和挂单测试，不开新仓。继续？"}[v];
   askAct({action:"mode",value:v},q,{label:"切到 LIVE="+v,ok:"切到 "+v,danger:v!=="pause",title:"切换真实交易模式"})}
 $("modebtns").addEventListener("click",e=>{const b=e.target.closest("button");if(!b||b.disabled)return;switchMode(b.dataset.mode)});
-const GROUPS=[["策略","策略"],["风控","真实交易风控"],["预挂","开盘前预挂（15 分钟市场）"],["预挂5","开盘前预挂 · BTC 5 分钟单独设置（留 0 / 留空 = 跟上面所有卡一样）"],["预挂E5","开盘前预挂 · ETH 5 分钟单独设置（留 0 / 留空 = 跟上面所有卡一样）"],["预挂E15","开盘前预挂 · ETH 15 分钟单独设置（留 0 / 留空 = 跟上面所有卡一样）"],["规则","规则吃单（黄金、原油固定时段）"],["高级","高级参数"]];
+const GROUPS=[["策略","策略"],["风控","真实交易风控"],["预挂","开盘前预挂（15 分钟市场）"],["预挂5","开盘前预挂 · BTC 5 分钟单独设置（留 0 / 留空 = 跟上面所有卡一样）"],["预挂15","开盘前预挂 · BTC 15 分钟单独设置（留 0 / 留空 = 跟上面所有卡一样）"],["预挂E5","开盘前预挂 · ETH 5 分钟单独设置（留 0 / 留空 = 跟上面所有卡一样）"],["预挂E15","开盘前预挂 · ETH 15 分钟单独设置（留 0 / 留空 = 跟上面所有卡一样）"],["预挂B5","开盘前预挂 · BNB 5 分钟单独设置（留 0 / 留空 = 跟上面所有卡一样）"],["预挂B15","开盘前预挂 · BNB 15 分钟单独设置（留 0 / 留空 = 跟上面所有卡一样）"],["规则","规则吃单（黄金、原油固定时段）"],["高级","高级参数"]];
 function fmt(s,v){return s.unit==="$"?"$"+v:s.unit==="¢"?v+"¢":s.unit?v+" "+s.unit:v}
 function capOf(s,v){return s.captions&&s.captions[v]?"（"+s.captions[v]+"）":""}  // a preset's own name: 1440 分钟（挂满） (1.152.2)
 function selected(s){return new Set(s.kind==="multi"?(s.value==="all"?s.options.map(o=>o[0]):s.value.split(",")):[s.value])}
@@ -19918,7 +19945,7 @@ function card(s){
   if(s.saved||s.overridden){const back=el("button","lnk","恢复环境变量");back.disabled=!data.enabled;back.addEventListener("click",()=>act({action:"set",values:{[s.key]:null}}));cu.append(back)}
   if(cu.childNodes.length)c.append(cu);
   return c}
-const TAB_NAMES={"策略":"策略","风控":"风控","预挂":"预挂","预挂5":"BTC 5分","预挂E5":"ETH 5分","预挂E15":"ETH 15分","规则":"规则","高级":"高级"};
+const TAB_NAMES={"策略":"策略","风控":"风控","预挂":"预挂","预挂5":"BTC 5分","预挂15":"BTC 15分","预挂E5":"ETH 5分","预挂E15":"ETH 15分","预挂B5":"BNB 5分","预挂B15":"BNB 15分","规则":"规则","高级":"高级"};
 function renderSettings(){if(!data)return;
   const box=$("cards"),a=document.activeElement;
   $("setbody").style.display=folded?"none":"";$("fold").textContent=folded?"展开":"收起";$("reset").disabled=!data.enabled;
@@ -30815,7 +30842,7 @@ class Bot:
                   "PREOPEN_WEEKEND": c.preopen.weekend_mode,  # (btc: 1.154.86; 1.154.87: as given — PREOPEN_WEEKEND_MARKETS=none turns the weekend off, not this)
                   "PREOPEN_WEEKEND_MARKETS": ("all" if c.preopen.weekend_pick is None else "none" if not c.preopen.weekend_pick
                                               else ",".join(r.short for r in preopen_cards() if r.key in c.preopen.weekend_pick)),  # 1.154.87
-                  "PREOPEN_BALANCE_CAP": flag(c.preopen.balance_cap),
+                  "PREOPEN_BALANCE_CAP": flag(c.preopen.balance_cap), "PREOPEN_KEEP_PLACED": flag(c.preopen.keep_placed),
                   "PREOPEN_AHEAD_MINUTES": str(c.preopen.ahead_minutes), "PREOPEN_CANCEL_SECONDS": str(c.preopen.cancel_seconds),
                   "PREOPEN_EXPIRY_SECONDS": str(c.preopen.expiry_seconds), "PREOPEN_ENTRY_SECONDS": str(c.preopen.entry_seconds),
                   "PREOPEN_BTC5_CANCEL_SECONDS": str(c.preopen.btc5_cancel_seconds), "PREOPEN_BTC5_EXPIRY_SECONDS": str(c.preopen.btc5_expiry_seconds),
@@ -30824,7 +30851,7 @@ class Bot:
                   "PREOPEN_BTC5_PRICE_CENTS": f"{float(c.preopen.btc5_price) * 100:g}", "PREOPEN_BTC5_SHARES": plain(float(c.preopen.btc5_shares)),
                   "PREOPEN_BTC5_DEEP_LEVELS": ("" if c.preopen.btc5_deep is None else "none" if not c.preopen.btc5_deep
                                                else ",".join(f"{float(p) * 100:g}x{float(s):g}" for p, s in c.preopen.btc5_deep)),
-                  **preopen_own_values(c.preopen, plain),  # 1.154.75: ETH 5- and 15-minute's own
+                  **preopen_own_values(c.preopen, plain),  # 1.154.75: ETH 5- and 15-minute's own (1.155.5: BTC 15-minute's, BNB 5- and 15-minute's)
                   "PREOPEN_MAX_OPEN_USD": plain(c.preopen.max_open_usd), "PREOPEN_RATE_PER_MIN": plain(c.preopen_rate_per_min),
                   "PREOPEN_APP_TRADING_PER_MIN": str(c.preopen.app_trading), "PREOPEN_APP_GENERAL_PER_MIN": str(c.preopen.app_general),
                   "PREOPEN_EXCLUSIVE": flag(c.preopen.exclusive), "PREOPEN_APP_AUTO": flag(c.preopen.app_auto), "PREDICT_RATE_AUTO": flag(c.predict_rate_auto),
