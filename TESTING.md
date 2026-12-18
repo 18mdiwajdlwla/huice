@@ -1,8 +1,26 @@
 # 测试与交付状态
 
-版本：1.155.35
+版本：1.155.37
 
 ## 已完成
+
+- 1.155.37（Predict 新协议的底层：新签名、/v2 下单撤单读单、新交易所授权、`/live ptest`。用户看完 Predict 12-17 的新协议长文后选的“三套策略一起做”，这是第一步；含 1.155.36）
+
+  **做法**：`live.py`：`ADDRESSES` 加新协议的 Exchange、Position、Gateway（主网、测试网各一套，和官方合约页逐字对过）；`PREDICT_ORDER_TYPES`（salt、maker、positionId、makerAmount、takerAmount、side、expiration、builder）和域名 `predict.fun Exchange` / `1`；`predict_limit_amounts`（份数取到 0.01 份往下取，价格在 0 和 $1 之间且在市场的最小价位上，买单金额 = 价格 × 份数，整除才行）；`build_predict_order`（有效期 2 分钟到 30 天、方向 0/1、positionId 是十进制正整数、两边金额大于 0、builder 32 个零字节）；`Wallet.predict_typed_data` / `predict_order_hash` / `sign_predict_order`（普通钱包 EIP-712 签名；Predict 账户用 `kernel_sign` 包成 86 字节）。`PredictApi.url`：`/v2/…` 走 API 的根（去掉 `/v1`），其余照旧；`send` 两条路（自己的线程池、规则吃单的线程池）都用它。`create_predict_order`（不包 data；success=false 是拒绝，带上错误码；应答里没有内容是“结果未知”，按哈希查）、`remove_predict_orders`（最多 100 张，四个清单在顶层）、`predict_order`（404 = 没有）、`predict_orders`（每页 50 张：/v2 只收 1–150）。`main.predict_trading` 和发单前的两处判断（冷却、`ORDER_SEND_CHECK`；预挂发单的两处）改按 `predict_tail` 认路径，/v2 的订单请求和 /v1 一样算。`main._remote_error` 多收请求的路径：Predict 的 `/v2/…` 报错时把应答里的 `error` 码写在说明前面（两条 HTTP 路都传路径）。`Chain.approval_steps(…, predict=True)`、`check_approvals` / `set_approvals` 的 `predict`；`--approve` 在旧协议几条都成功后补发新协议这一笔，`--check` 列出它；`refresh_approvals` 多读一项，`/live` 和网页显示。`LiveBot.live_ptest_once`（`/live ptest`）：读分类、确认是新协议、取第一个市场的第一个结果、读盘口定价、查 1 USDT 下限和单笔上限、查授权；先把哈希写进数据库再发单；四步（下单 / 按哈希读回 / 撤单 / 最终状态）；没确认撤掉的按哈希留在 `LIVE_TEST_OPEN`（带 `protocol`），下次测试先用 /v2 查、还挂着就撤。`TELEGRAM_CHANGES["/live"]` 加 `ptest`，`/live` 的帮助加一行。
+
+  **对照**：一个子代理按 Predict 文档（12-17 的迁移指南、订单签名、下单、撤单、订单状态、授权、合约地址、OpenAPI）和 PyPI 上的 predict-sdk 0.1.8 整理了一份规格，逐项和实现对过：地址、域名、类型哈希、结构哈希、请求体字段与类型（side、expiration 是数字，其余是字符串；builder 可以不填或 null）、撤单应答的四个清单在顶层、每页 1–150 都一致。
+
+  **测试**：`test_predict_v2`（新，8 项）——官方文档的类型哈希、结构哈希，主网的订单哈希，普通钱包签名能还原地址，Predict 账户 86 字节；金额（价位、整除、往下取到 0.01 份、卖单两边对调）和各项拒绝；/v2 的地址（主网、测试网，真实 `send` 的两条路）、限额归类、冷却、发单前判断；四个接口的请求体和应答；/v2 报错带错误码（两条 HTTP 路，/v1 和别的主机不变）；新交易所授权（读、显示、`--approve` 只在旧协议都成功后补发、`--check`）；`/live ptest`（请求体逐字段、按哈希读回、撤单、最终状态、数据库里不留）；不发单的五种情况；被拒时写出请求体（不含签名）；应答丢失按哈希找到并撤掉；撤单只被受理时留到下次、下次用 /v2 查并撤掉；3 位小数市场；价格在两档之间往下取。`test_trading`、`test_audit_live-b` 跟着改：授权多一项、`set_approvals` 多一个参数。
+
+  **结果**：57 处改动逐处撤回再测，全部被抓到（第一轮 51 处里有 2 处没抓到，是测试没覆盖到——真实 `send` 发往 /v2 的地址、价格在两档之间往下取——补了测试后这 2 处也抓到；又为报错带错误码、规则吃单线程池那条发送路加了 6 处）。三套全量测试都是 196/196（Python 3.13 且必须跑浏览器检查、Python 3.12、按镜像的文件布局）。
+
+- 1.155.36（Predict 新协议的场次不下单、私聊提醒、/preopen 和 /diag 各一行。用户看完 Predict 12-17 的更新后选的：“先做提醒和跳过”）
+
+  **做法**：`main.note_protocol` 记下每次读到的分类走哪个协议（`PROTOCOLS`，按分类；新协议分类的结果代币另记 `PROTOCOL_TOKENS`；各 2 万条，超了丢最旧的一半）——在原策略的找市场（`PredictFeed.find`）、目标价重读（`strike`，迁移的分类从这次读起就知道）和预挂、规则吃单共用的 `preopen.category_market` 里记。`protocol_refusal` / `token_protocol_refusal` 给出原因 `PROTOCOL_WORDS`。三条下单路：预挂 `candidate_problem`（卡在选中之后、其他原因之前；`enqueue` 记进“没挂的已发布场次”并计数、提醒；`place_pair` 排队后分类变了也不挂）；规则吃单找到市场时不接（10 分钟后再看）、`place` 再拦一次；原策略 `live_room`（LIVE=off 的模拟不管）和 `live_send_block`（发出前再查）。`live.build_order` 拒签新协议代币，哪条路来的都一样。`protocol_skip` 按系列计场次（同一场只算一次），每个系列第一次私聊提醒（`predict:protocol` 进 `LIVE_NOTE_MUST`，不另限频）。/preopen 的“新协议：”一行只算预挂自己的；/diag 的“Predict 新协议：”一行（`protocol_line`）。
+
+  **测试**：`test_protocol_guard`（新）——记录表（没写协议的不记、大小写、最新一次读为准、超量丢最旧的一半、代币也一样）；签单拦截；按系列计数、只提醒一次、超量只计数；/diag 一行的三种样子；原策略的找市场和目标价重读都记；预挂：新协议场次不排队、记原因、提醒一次、/preopen 一行，改回旧协议照常排队；排队后分类变了不挂；规则吃单：不接、10 分钟后再看、只提醒一次、改回旧协议照常；找到之后分类变了不下单（同样流程旧协议会下单）；原策略：决定和发出前都拦、只提醒一次、梯子档位也拦、模拟不管、改回旧协议照常。
+
+  **结果**：41 处改动逐处撤回再测，全部被抓到（第一轮有 2 处没抓到，是测试写得不准——/preopen 那一行只算预挂自己的、规则吃单“10 分钟后再看”要等过它本来 30 秒的节奏才分得出——改准后这 2 处也抓到）。三套全量测试都是 195/195（Python 3.13 且必须跑浏览器检查、Python 3.12、按镜像的文件布局）。
 
 - 1.155.35（控制台上的交易操作也私聊提醒。用户看完第九份审计的选项后选的：“网页急停类操作也私聊提醒”）
 
