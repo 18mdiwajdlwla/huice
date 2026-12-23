@@ -61,7 +61,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.44"
+VERSION = "1.155.46"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -19521,7 +19521,8 @@ button.tog{font-family:inherit}.fsort select{font:inherit;font-size:12.5px;borde
 .famt input:focus,.fsort select:focus,.hotset input:focus,.panel input[type=number]:focus{border-color:var(--best);box-shadow:0 0 0 3px var(--ring)}
 /* a phone: the bar is one rail that scrolls sideways (chips, sort, size), so it does not stack three rows on top of every screen */
 @media(max-width:560px){.fbar{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;overscroll-behavior-x:contain;-webkit-overflow-scrolling:touch;margin:0 -16px 4px;padding:6px 16px;--tap:-7px;mask-image:linear-gradient(90deg,#000 calc(100% - 28px),transparent);-webkit-mask-image:linear-gradient(90deg,#000 calc(100% - 28px),transparent)}
-.fbar::-webkit-scrollbar{display:none}.fbar>*{flex:none}.fchips{flex-wrap:nowrap}.fbar .famt:after{content:"";display:block;width:12px;flex:none}}
+.fbar::-webkit-scrollbar{display:none}.fbar>*{flex:none}.fchips{flex-wrap:nowrap}.fbar .famt:after{content:"";display:block;width:12px;flex:none}
+.fchips,.famt,#amts{align-self:stretch}#amts{display:flex}}
 #stale{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;background:var(--warn-bg);border:1px solid var(--warn);color:var(--text);border-radius:12px;padding:8px 12px;margin:6px 0;font-size:13px}
 body.olddata .card.hot{border:1px solid var(--line);box-shadow:var(--shadow);padding:12px 14px 10px}
 body.olddata .edge.best,body.olddata .edge.hot{border-color:transparent;background:var(--chip)}
@@ -19629,11 +19630,14 @@ input:not([type=checkbox]):not([type=radio]),select,textarea{font-size:16px!impo
    chips, a section's own sort list and a price ladder's rows are drawn taller; the others keep their look and the cards their
    height, and the area that takes the tap grows into the space around them: a card's 昨收 line, a section's title, "Predict ↗",
    the filter chips (the whole bar's height on a phone's one-row rail: --tap, its padding and the chip's border; 3 px a side where
-   the bar wraps into rows, so that two rows' chips never take each other's taps). "为什么挂 / 不挂单" takes the tap across the card's whole width. No two of these
+   the bar wraps into rows, so that two rows' chips never take each other's taps). 1.155.46 (the tenth outside review, UI-002): on the rail a
+   chip is drawn as high as the rail's content (align-self: the rules above) — with a font whose list or box is the taller of them the chip
+   stood in the middle of it, --tap short of both edges; and the rows are 7 px apart: at 5 each took the tap nearest the other's chip.
+   "为什么挂 / 不挂单" takes the tap across the card's whole width. No two of these
    areas lie over each other: where a card's first line under its name is the 昨收 line, the star and the grip keep theirs */
 .hr .tog{padding:7px 12px 7px 10px}.opp{padding:7px 12px}h2 .fold{padding:9px 12px 9px 0;margin:-9px 0}h2 .secsort select{min-height:34px}
 summary{padding:8px 0;margin:-6px 0}.price-lad .touched{margin-top:4px}.whyh{display:block;width:100%;padding:6px 0 9px;margin:-3px 0 -9px}.pg .pcell{padding:8px 0}
-.fbar .tog,.quote a.open{position:relative}.fbar .tog{padding:5px 11px}.fbar .tog:after{content:"";position:absolute;inset:var(--tap,-4px) 0}
+.fbar .tog,.quote a.open{position:relative}.fbar .tog{padding:5px 11px}.fbar .tog:after{content:"";position:absolute;inset:var(--tap,-4px) 0}.fbar,.fchips{row-gap:7px}
 .star,.grip{position:relative;z-index:1}.quote a.open:after{content:"";position:absolute;inset:-6px}}
 </style></head><body><div class="wrap">
 <header><div class="ttl"><h1>收盘涨跌概率</h1><div class="meta" id="meta">加载中…</div></div><div class="hr"><label class="tog"><input type="checkbox" id="showbook" checked>显示 Predict 盘口</label><button type="button" class="tog" id="theme" title="切换主题">◐ 自动</button><button type="button" class="tog" id="edit" title="调整卡片和栏目顺序、隐藏卡片或栏目、改高亮门槛">✎ 自定义</button><a class="tog" id="ctl" href="#" title="交易控制台：真实交易、订单、参数">⚙ 控制台</a><a class="tog" id="jrn" href="#" title="模拟交易复盘：每笔证据、导出">📒 复盘</a></div></header>
@@ -21467,7 +21471,7 @@ function evCurve(pts,width){  // 1.155.0 (the owner's screenshot of another revi
   // written shorter (the days alone; the times alone within one day), the first left out where even that does not fit
   if(marks.length===2&&evTextW(txt[0])+evTextW(txt[1])+20>pw){txt=marks.map(m=>one?evWhen(m).slice(6):evWhen(m).slice(0,5));
     if(evTextW(txt[0])+evTextW(txt[1])+20>pw){marks=[last.t];txt=[txt[1]]}}
-  marks.forEach((m,k)=>{const t=el("text",{x:x(m).toFixed(1),y:H-8,"text-anchor":span===0?"middle":k===0&&marks.length>1?"start":k===marks.length-1?"end":"middle"});t.textContent=txt[k];svg.append(t)});
+  marks.forEach((m,k)=>{const t=el("text",{x:x(m).toFixed(1),y:H-8,class:"when","text-anchor":span===0?"middle":k===0&&marks.length>1?"start":k===marks.length-1?"end":"middle"});t.textContent=txt[k];svg.append(t)});
   evHover(svg,pts,x,W,L,pw,T,H,B);
   return svg}
 // 1.155.29 (an outside UX audit, 12-17): a point of the curve read where it is — the pointer over it, or a finger on it: the moment (Beijing), the
@@ -22722,24 +22726,37 @@ function renderPositions(L){const box=$("positions");box.replaceChildren();
 function renderAlerts(){const box=$("exlist");$("exbox").classList.toggle("alert",!!box.querySelector(".ex"));$("exbox").classList.toggle("alert-bad",!!box.querySelector(".ex.bad"))}
 // 1.155.44 (the read-only audit's P2-003): real orders are turned on or off with one question wherever it is done — the mode buttons, 恢复环境变量
 // on the LIVE card (one click, nothing asked) and on the two strategies' own switches, 清除全部 (asked, the mode that follows not named):
-// what holds now, what will after, and what that does to each strategy's orders. The mode the question named goes with the request
-// (live_after): the server carries out no other (control_mode_unasked)
-const MODE_DOES={on:"会在 Predict 真实下单：原策略的每个决定都真实下单；开盘前预挂、规则吃单开着的话也开始下单。",
+// what holds now, what will after, and what that does to each strategy's orders.
+// 1.155.46 (the tenth outside review, P1-002 and P2-002): both, for all three settings that start real orders, go with the request as the
+// question had them (askedOf, taken as it is asked): the server turns none on that was not asked about, nor once any of them is another —
+// switched on another device, or by Telegram, while the question stood (control_unasked)
+const REAL=["LIVE","PREOPEN_15M","RULE_TAKER"];
+function askedOf(after){const o={};REAL.forEach(k=>{const v=settingOf(k).value;o[k]=[v,k in after?after[k]:v]});return o}
+const MODE_DOES={on:"会在 Predict 真实下单：原策略的每个决定都真实下单；",  // (and the two with switches of their own: othersSay)
   pause:"登录 Predict，可以自检和挂单测试，不开新仓：开盘前预挂会撤掉挂着的单，规则吃单不再下单，原策略已有的挂单保留（按规则该撤还会撤）。",
   off:"只记账，不下单：撤掉还没成交的真实挂单（原策略的和预挂的都撤，以 Predict 的确认为准），已有持仓继续跟踪到结算；下次重新部署后不登录 Predict，也不自动领取。"};
-const SWITCH_DOES={PREOPEN_15M:{on:"开盘前预挂会开始挂单。",off:"开盘前预挂会停下，并撤掉挂着的单。"},
+const SWITCH_DOES={PREOPEN_15M:{on:"开盘前预挂会开始真实挂单。",off:"开盘前预挂会停下，并撤掉挂着的单。"},
   RULE_TAKER:{on:"规则吃单会真实下单。",paper:"规则吃单只记录，不下单。",off:"规则吃单停下，不再下单。"}};
 function settingOf(key){return ((data&&data.settings)||[]).find(x=>x.key===key)||{key,label:key,value:""}}
 function backTo(s){const r=(data&&data.restored)||{};return s.key in r?r[s.key]:s.value}  // its value once the environment's applies again (the server's own reading of it)
-function modeAsk(to){const L=(data&&data.live)||{};
-  return "真实交易模式\n现在：LIVE="+(L.mode||"off")+"\n之后：LIVE="+to+"\n\n"+(MODE_DOES[to]||"")
-    +(to==="on"&&L.paused?"\n\n现在还在“暂停开新仓”（"+L.paused+"）：切过去后要再点“恢复”才会下单。":"")
-    +(to==="on"&&L.killed?"\n\n今日亏损停机正在生效（"+L.killed+"）：切过去后要点“恢复”，或等到明天 0 点（北京时间），才会开新仓。":"")}
+function heldSay(done){const L=(data&&data.live)||{};  // what holds every strategy's orders back all the same once on (done: 切过去, 开启)
+  return (L.paused?"\n\n现在还在“暂停开新仓”（"+L.paused+"）："+done+"后要再点“恢复”才会下单。":"")
+    +(L.killed?"\n\n今日亏损停机正在生效（"+L.killed+"）："+done+"后要点“恢复”，或等到明天 0 点（北京时间），才会开新仓。":"")}
+// 1.155.46: LIVE=on starts them too, where they are on — said of each as it will be (after: what the same step makes of them, 清除全部's),
+// not 开着的话: one switched off here, on again since (a 清除全部 that ended real trading, another device), was not named by any question
+function othersSay(after){const does={on:"开着，也开始下单",paper:"只记录，不下单"};
+  return [["PREOPEN_15M","开盘前预挂"],["RULE_TAKER","规则吃单"]].map(([k,n])=>n+(does[after&&k in after?after[k]:settingOf(k).value]||"没开")).join("；")+"。"}
+function modeAsk(to,after){const L=(data&&data.live)||{};
+  return "真实交易模式\n现在：LIVE="+(L.mode||"off")+"\n之后：LIVE="+to+"\n\n"+(MODE_DOES[to]||"")+(to==="on"?othersSay(after)+heldSay("切过去"):"")}
+// 1.155.45 (the owner: "加上确认框"): a strategy's own switch, the same words wherever it is turned — its 开 (pick) and 恢复环境变量 (backAct)
+function switchAsk(s,to){const L=(data&&data.live)||{};
+  return s.label+"\n现在："+askValue(s,s.value)+"\n之后："+askValue(s,to)+"\n\n"+(SWITCH_DOES[s.key][to]||"")
+    +(to!=="on"||!L.mode?"":(L.mode!=="on"?"\n\n真实交易模式现在是 LIVE="+L.mode+"：开启后先不下单，切到 LIVE=on 以后才开始。":"")+heldSay("开启"))}
 function modeNo(v){return !data||!data.live?"":data.safe?"安全模式里不能切换：先在 Railway 把填错的变量改对"
   :v==="on"&&data.live.allowed===false?"部署变量 LIVE_TRADING_ALLOWED=off：在 Railway 改成 on 并重新部署后才能切到 on":""}  // why the server would refuse it: asked nothing then
 async function switchMode(v){if(!data||!data.live||v===data.live.mode)return;
   const no=modeNo(v);if(no)return toast(no,false);
-  askAct({action:"mode",value:v},modeAsk(v)+"\n\n继续？",{label:"切到 LIVE="+v,ok:"切到 "+v,danger:v!=="pause",title:"切换真实交易模式"})}
+  askAct({action:"mode",value:v,asked:askedOf({LIVE:v})},modeAsk(v)+"\n\n继续？",{label:"切到 LIVE="+v,ok:"切到 "+v,danger:v!=="pause",title:"切换真实交易模式"})}
 $("modebtns").addEventListener("click",e=>{const b=e.target.closest("button");if(!b||b.disabled)return;switchMode(b.dataset.mode)});
 const GROUPS=[["策略","策略"],["风控","真实交易风控"],["预挂","开盘前预挂（15 分钟市场）"],["规则","规则吃单（黄金、原油固定时段）"],["高级","高级参数"]];
 // 1.155.17 (the owner: "预挂的市场可以自定义单独设置"): each card picked to have settings of its own (单独设置哪几张卡) a group of its own
@@ -22760,13 +22777,18 @@ function pick(s,v){
   const n=(drafts[s.key]||{}).n;
   // (1.155.29, an outside UX audit: the preset in force picked over a draft — nothing to save, and the draft stood with its 未保存: dropped)
   if(v===s.value){if(drafts[s.key]){delete drafts[s.key];renderSettings(true)}return}
-  act({action:"set",values:{[s.key]:v}},false,{onOk:()=>{const d=drafts[s.key];if(d&&d.n===n)delete drafts[s.key]}})}
+  const body={action:"set",values:{[s.key]:v}},o={onOk:()=>{const d=drafts[s.key];if(d&&d.n===n)delete drafts[s.key]}};
+  // 1.155.45: 开盘前预挂's and 规则吃单's 开 started real orders at one tap: asked first. Off (and paper) at once, as before — nothing stands
+  // before a stop; no question either where it starts nothing: no real trading here, or the safe mode (the server refuses, and says why)
+  if(v==="on"&&SWITCH_DOES[s.key]&&data.live&&!data.safe){const name="开启“"+s.label.split("（")[0]+"”";
+    body.asked=askedOf({[s.key]:v});return askAct(body,switchAsk(s,v)+"\n\n继续？",{...o,label:name,ok:"开启",danger:true,title:name})}
+  act(body,false,o)}
 function backAct(key){const n=(drafts[key]||{}).n;  // 恢复环境变量 — and the draft with it (1.155.29: it stood with its 未保存 beside the value restored)
   const body={action:"set",values:{[key]:null}},o={onOk:()=>{const d=drafts[key];if(d&&d.n===n)delete drafts[key]}};
   const s=settingOf(key),to=backTo(s),live=key==="LIVE"&&data&&data.live,does=live?MODE_DOES:SWITCH_DOES[key];
   if(!does||to===s.value)return act(body,false,o);
-  if(live)body.live_after=to;
-  askAct(body,(live?modeAsk(to):s.label+"\n现在："+askValue(s,s.value)+"\n之后："+askValue(s,to)+"\n\n"+(does[to]||""))
+  body.asked=askedOf({[key]:to});
+  askAct(body,(live?modeAsk(to):switchAsk(s,to))
     +"\n\n“恢复环境变量”= 不再用网页上保存的值，改用"+(s.env?" Railway 里填的值（"+key+"="+s.env+"）":"默认值（Railway 里没有填 "+key+"）")+"。继续？",
     {...o,label:"恢复环境变量（"+s.label+"）",ok:"改成 "+to,danger:to!=="pause"&&to!=="paper",title:live?"切换真实交易模式":"恢复环境变量"})}
 function setChanged(s){return !!(s.saved||s.overridden)||s.key==="PREOPEN_CARD_MAX_DAILY_LOSS_USD"&&clOwnSet()}  // (1.155.25: a card's own line saved, in cardLines)
@@ -23293,8 +23315,9 @@ function barStop(){const L=data&&data.live;if(L&&L.mode!=="off"&&data.enabled)$(
 // 1.155.44 (the read-only audit's P2-003): 清除全部 names the trading mode that follows, and every setting that will be another (现在 → 之后), as a preset does
 function resetAsk(){const L=data&&data.live,to=backTo(settingOf("LIVE")),R=(data&&data.restored)||{};
   const rows=((data&&data.settings)||[]).filter(s=>s.key!=="LIVE"&&s.key in R).map(s=>s.label+"："+askValue(s,s.value)+" → "+askValue(s,R[s.key]));
-  const mode=!L?"":to===L.mode?"真实交易模式不变（LIVE="+to+"）。\n\n":modeAsk(to)+"\n\n";
-  askAct({action:"reset",...(L?{live_after:to}:{})},"清除网页上保存的全部设置，改用 Railway 里填的值（没有填的用默认值）。\n\n"+mode
+  const after={};REAL.forEach(k=>{after[k]=backTo(settingOf(k))});
+  const mode=!L?"":to===L.mode?"真实交易模式不变（LIVE="+to+"）。\n\n":modeAsk(to,after)+"\n\n";
+  askAct({action:"reset",asked:askedOf(after),rev:data&&data.rev},"清除网页上保存的全部设置，改用 Railway 里填的值（没有填的用默认值）。\n\n"+mode
     +(rows.length?(L?"另外会改 ":"会改 ")+rows.length+" 项（现在 → 之后）：\n"+rows.join("\n")+"\n\n挂着的单按改后的设置重新判断。":"其他设置不变。")
     +(data&&data.saved_unseen?"\n\n没点亮的卡存过的 "+data.saved_unseen+" 项单独设置也会一起清掉。":"")+"\n\n继续？",{ok:"清除全部",danger:true,title:"清除全部设置"})}
 $("reset").addEventListener("click",resetAsk);
@@ -25478,6 +25501,7 @@ class Bot:
         # settling adds its own (sigma_note) — no pass over the samples of sixty days at every quarter hour and 5-minute mark
         self.sigma_moves: dict[str, dict[str, float]] | None = None
         self.sim_taker_seen: dict[str, int] = {}  # taker slot -> when (ms) its side was first buyable in the run of looks that still finds it so (SIM_TAKER_HOLD_SECONDS)
+        self.sim_taker_cards: dict[str, str] = {}  # ...market -> its card's key, for the markets such a run was seen on (sim_taker_unpriced, 1.155.46)
         # market -> {"end": its end (ms), "up" / "down": {price level in that side's terms: [shares the paper takers bought there and
         # the earlier resting orders were credited, shares the order resting on that side now was credited]}}: what the paper fills have
         # already taken of the asks the book still shows (sim_paper_book)
@@ -25686,6 +25710,12 @@ class Bot:
         """One card's (one record's) turn in a round over all of them: ``with self.card_guard("概率", key, name) as look:`` — an
         error inside is that card's alone and the round goes on (CardGuard, 1.155.43)."""
         return CardGuard(self, part, key, name)
+
+    def card_failed(self, part: str, key: str, since: float) -> bool:
+        """Whether this card's turn in ``part`` has raised since that moment (monotonic) — for one who asked for the card and was handed
+        nothing: an error, or nothing to price (1.155.46)."""
+        row = (self.__dict__.get("card_fault_rows") or {}).get((part, key))
+        return row is not None and row["last"] >= since
 
     def card_faults(self) -> list[dict]:
         """The cards that failed within CARD_FAULT_KEEP_S, the longest first: in what (``part``), the name, from when to when (monotonic),
@@ -32664,14 +32694,17 @@ class Bot:
         ways, kinds = self.config.sim_ways, self.config.sim_markets
         changed: list[tuple[str, dict]] = []  # written once, in one transaction
         for mk in markets.values():
-            with self.card_guard("决策", self.card_level(mk), mk.item):  # 1.155.43 (CardGuard): one market's error leaves the others' decisions standing
+            with self.card_guard("决策", self.card_level(mk), mk.item) as look:  # 1.155.43 (CardGuard): one market's error leaves the others' decisions standing
                 if mk.hold or mk.book.stale(now_ms) or not self.sim_in_scope(mk) or book_crossed(mk.book):
                     self.sim_taker_unseen(mk)  # a look that cannot judge the market breaks its takers' runs (SIM_TAKER_HOLD_SECONDS)
                     continue  # positions filled in other kinds (SIM_MARKETS narrowed) still settle below; resting ones are withdrawn
                 self.sim_paper_seen(mk)  # the asks paper fills took that this book no longer shows are forgotten (1.150.0)
                 self.sim_quote(mk, trades, now_ms, changed)
                 self.sim_take(mk, trades, now_ms, changed)
+            if look.why:
+                self.sim_taker_unseen(mk)  # 1.155.46 (the tenth outside review, P2-001): nor does a look an error cut short judge it
         self.sim_taker_seen = {tid: at for tid, at in self.sim_taker_seen.items() if tid.rsplit("|", 2)[0] in markets}  # gone markets forgotten
+        self.sim_taker_cards = {market: key for market, key in self.sim_taker_cards.items() if market in markets}
         t2 = time.monotonic()
         opened, rekeys, unpriced = {tid for tid, _ in changed}, [], set()
         freed: dict[str, dict] = {}  # market -> a record withdrawn below by a rule: its slot is quoted again in this look (sim_requote_freed)
@@ -32892,17 +32925,18 @@ class Bot:
             if trade is None or trade.get("final") or trade["status"] != "resting":
                 continue
             before = trade_mark(trade)
-            self.sim_fill(trade, mk, now_ms)
-            if trade["status"] == "resting":
-                why = self.sim_withdraw_reason(trade, mk, now_ms)
-                if not why and self.sim_express_acts(reason := self.sim_requote_reason(trade, mk, now_ms)):
-                    why = reason
-                if why:
-                    self.sim_withdraw(trade, why, now_ms)
-                    trade["withdrawn"]["rule"] = True
-                    self.sim_express_note(tid, float(trade.get("price") or 0))
-                    if float(trade.get("shares") or 0) <= 1e-9:
-                        rekeys.append(tid)
+            with self.card_guard("记录", tid, str(trade.get("item") or tid)):  # 1.155.46: as the step's — one that raised ended the whole look, its market's takers with it
+                self.sim_fill(trade, mk, now_ms)
+                if trade["status"] == "resting":
+                    why = self.sim_withdraw_reason(trade, mk, now_ms)
+                    if not why and self.sim_express_acts(reason := self.sim_requote_reason(trade, mk, now_ms)):
+                        why = reason
+                    if why:
+                        self.sim_withdraw(trade, why, now_ms)
+                        trade["withdrawn"]["rule"] = True
+                        self.sim_express_note(tid, float(trade.get("price") or 0))
+                        if float(trade.get("shares") or 0) <= 1e-9:
+                            rekeys.append(tid)
             if trade_mark(trade) != before:
                 changed.append((tid, trade))
         for tid in rekeys:
@@ -32962,6 +32996,8 @@ class Bot:
         or starts its run of such looks (sim_taker_seen); a side not buyable ends its run. SIM_TAKER_HOLD_SECONDS
         buys only from a run that long: a price wick that lifts the fair price for a second and falls back (Binance's
         trades are pushed as they print; Predict's book lags them) makes a side buyable for one look, not for a run."""
+        if buyable:
+            self.sim_taker_cards[mk.market] = mk.key
         for side in ("up", "down"):
             tid = f"{mk.market}|{side}|吃"
             if side in buyable:
@@ -32970,10 +33006,20 @@ class Bot:
                 self.sim_taker_seen.pop(tid, None)
 
     def sim_taker_unseen(self, mk: SimMarket) -> None:
-        """A look that cannot judge this market (the card holds, a stale or crossed book, out of scope) ends both sides'
-        runs: the edge was not seen to hold through it."""
+        """A look that cannot judge this market (the card holds, a stale or crossed book, out of scope, 1.155.46: an error on the
+        way) ends both sides' runs: the edge was not seen to hold through it."""
         for side in ("up", "down"):
             self.sim_taker_seen.pop(f"{mk.market}|{side}|吃", None)
+
+    def sim_taker_unpriced(self, key: str, priced: set[str]) -> None:
+        """1.155.46: ...and so does a look this card could not even be priced for (an error: sim_markets leaves its markets out; a daily
+        card's odds raising — odds_items — leaves out that one alone), for every market of the card not among ``priced``. The step
+        forgets them by themselves — they are not among its markets — the express lane, which has this one card to look at and was
+        not handed them, did not: the run went on over it."""
+        for market in [market for market, card in self.sim_taker_cards.items() if card == key and market not in priced]:
+            del self.sim_taker_cards[market]
+            for side in ("up", "down"):
+                self.sim_taker_seen.pop(f"{market}|{side}|吃", None)
 
     def sim_taker_hold(self, mk: SimMarket) -> float:
         """How long a side of this market has to stay buyable before a taker buys it: SIM_TAKER_HOLD_RANGE_SECONDS on
@@ -33184,8 +33230,12 @@ class Bot:
             # hold it meanwhile, and live_requote_freed reads one clock for several keys' looks, each behind the last one's placements
             now_ms = max(now_ms, self.market.now_ms())
             trades: Any = None  # 1.154.22: the records taken only once a market is judged (a copy of the whole map: not for a key with none to judge)
-            for mk in self.sim_markets_for(key, now_ms):  # this key's markets alone: the other cards and ladders are not priced for it
-                with self.card_guard("决策", self.card_level(mk), mk.item):  # 1.155.43 (CardGuard): as the step's
+            began = time.monotonic()
+            markets = self.sim_markets_for(key, now_ms)  # this key's markets alone: the other cards and ladders are not priced for it
+            if self.card_failed("定价", key, began) or self.card_failed("概率", key, began):
+                self.sim_taker_unpriced(key, {mk.market for mk in markets})  # 1.155.46
+            for mk in markets:
+                with self.card_guard("决策", self.card_level(mk), mk.item) as look:  # 1.155.43 (CardGuard): as the step's
                     if trades is None and (mk.decided or not (mk.hold or mk.book.stale(now_ms) or not self.sim_in_scope(mk) or book_crossed(mk.book))):
                         trades = self.sim_trades()
                     if mk.hold or mk.book.stale(now_ms) or not self.sim_in_scope(mk) or book_crossed(mk.book):
@@ -33202,6 +33252,8 @@ class Bot:
                     if self.config.sim_ways != "taker":
                         self.sim_quote(mk, trades, now_ms, changed, express=True)
                     self.sim_take(mk, trades, now_ms, changed)
+                if look.why:
+                    self.sim_taker_unseen(mk)  # 1.155.46 (P2-001): as the step's
             if changed:
                 self.sim_save(changed)
                 self.sim_express_count += 1
@@ -35903,19 +35955,60 @@ class Bot:
             held = self.__dict__["control_env_held"] = (env, values)
         return held[1]
 
-    def control_mode_unasked(self, data: dict) -> str:
-        """1.155.44 (the read-only audit's P2-003): why a request that gives LIVE back to the environment — 恢复环境变量 on its card,
-        清除全部 — is not carried out ("" when it may be): the trading mode would change, and the request does not name the one that
-        follows (``live_after``, from the question the page asked). A page loaded before this version asks nothing on the first and does
-        not name the mode on the second; one whose data are old named another."""
+    REAL_TRADING = False  # (LiveBot's: True) this bot can place real orders: what turns them on is asked about first (control_unasked)
+    CONTROL_REAL = {"LIVE": "真实交易模式", "PREOPEN_15M": "开盘前预挂", "RULE_TAKER": "规则吃单"}  # 1.155.46: the settings that start real orders
+
+    def control_real(self, config: Config | None = None) -> dict[str, str]:
+        """Those three as the page has them (control_values), under ``config`` or the one in force."""
+        c = config or self.config
+        return {"LIVE": c.live_mode, "PREOPEN_15M": "on" if c.preopen.enabled else "off", "RULE_TAKER": c.rules.mode}
+
+    def control_rev(self) -> str:
+        """1.155.46: a mark of every setting saved on the page, another once any is: what 清除全部 was asked about with (``rev``)."""
+        return hashlib.sha256(json.dumps(self.store.get("control:env"), sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+    def control_stops(self, after: Config) -> bool:
+        """1.155.46: whether ``after`` takes the trading mode down — on to pause or off, pause to off: a stop, no strategy places a real
+        order then, whatever its own switch says (and turning the mode on again is a question of its own, that says which would)."""
+        steps = ("off", "pause", "on")
+        return steps.index(after.live_mode) < steps.index(self.config.live_mode)
+
+    def control_unasked(self, data: dict, after: Config) -> str:
+        """Why the page's request is not carried out ("" when it may be), the settings as it would leave them in ``after``. 1.155.46
+        (the tenth outside review, P1-002 and P2-002): whatever starts real orders — LIVE, the pre-open mode or the rule taker turned
+        on: by its button, 恢复环境变量 or 清除全部 — has been confirmed first, and by a question that said what holds at this moment
+        and what will after: the request brings both for all three (``asked``: {key: [now, after]}, the page's askedOf). Only the mode
+        a restore led to was named (1.155.44: live_after), and nothing at all for the two strategies: 清除全部 asked while LIVE was on
+        ("真实交易模式不变"), Telegram's /live mode pause, then the old question confirmed — real orders on again. A restore that changes
+        LIVE in any way is asked about too, as since 1.155.44. Never in the way of a stop: a button that turns one of them off (or to
+        pause, or paper) names nothing, and a restore or a 清除全部 that ends real trading, or pauses it (control_stops), is held to no
+        more than having been asked about — by any question, a page's of 1.155.44 and 45 too (live_after) — whatever changed since.
+        Else a page loaded before this version names nothing: it is told to load again."""
+        if not self.REAL_TRADING:
+            return ""
+        now, then = self.control_real(), self.control_real(after)
         values = data.get("values") if isinstance(data.get("values"), dict) else {}
-        if not (data.get("action") == "reset" or "LIVE" in values and (values["LIVE"] is None or not str(values["LIVE"]).strip())):
+        back = {k for k in self.CONTROL_REAL if data.get("action") == "reset" or k in values and (values[k] is None or not str(values[k]).strip())}
+        if not any(then[k] == "on" != now[k] for k in now) and not ("LIVE" in back and then["LIVE"] != now["LIVE"]):
             return ""
-        now, then = self.config.live_mode, self.control_env_values().get("LIVE", self.config.live_mode)
-        if then == now or str(data.get("live_after") or "") == then:
+        asked = data.get("asked")
+        if asked == {k: [now[k], then[k]] for k in now}:
             return ""
-        return (f"没有执行：这一步会把真实交易模式从 LIVE={now} 变成 LIVE={then}（环境变量的值），要先在页面上确认过才执行。"
-                "请刷新控制台页面，再点一次。")
+        if self.control_stops(after) and (isinstance(asked, dict) or str(data.get("live_after") or "") == then["LIVE"]):
+            return ""
+        word = lambda k, v: ("LIVE=" if k == "LIVE" else "") + (v if v in ("on", "off", "pause", "paper") else "？")
+        if not isinstance(asked, dict):
+            moves = "、".join(f"{name}从 {word(k, now[k])} 变成 {word(k, then[k])}" + ("（环境变量的值）" if k in back else "")
+                             for k, name in self.CONTROL_REAL.items() if now[k] != then[k])
+            return f"没有执行：这一步会把{moves}，要先在页面上确认过才执行。请刷新控制台页面，再点一次。"
+
+        def said(k: str, pair: Any) -> str:
+            a, b = pair if isinstance(pair, list) and len(pair) == 2 else ("", "")
+            return f"{word(k, a)} → {word(k, b)}" if a != b else f"{word(k, a)}（不变）"
+
+        moved = "；".join(f"{name}：确认框里写的是 {said(k, asked.get(k))}，现在是 {said(k, [now[k], then[k]])}"
+                         for k, name in self.CONTROL_REAL.items() if asked.get(k) != [now[k], then[k]])
+        return f"没有执行：你确认之前设置已经变了{'。' + moved if moved else ''}。请看清现在的设置，再点一次。"
 
     CONTROL_CHANGES_SHOWN = 1000  # characters of 清除全部's answer given to what changed; the rest counted
 
@@ -35987,6 +36080,7 @@ class Bot:
         # 1.155.44 (the read-only audit's P2-003): each setting whose value the environment alone would make another — that value: what
         # 恢复环境变量 and 清除全部 are asked about with (backAct, resetAsk); how many saved values are of cards not shown goes with it
         restored = {key: value for key, value in self.control_env_values().items() if value != values.get(key, "") and key not in hidden}
+        # (1.155.46: "rev" — the settings saved as they stand here: 清除全部 is carried out only while they do, control_rev)
         own_groups = [[group, f"开盘前预挂 · {name}单独设置（留 0 / 留空 = 跟上面所有卡一样）", tally_name(card) if (card := tally_card(key)) else name]
                       for key, _, name, group in preopen_own_table() if key in picked]
         return {"version": VERSION, "server_ms": now_ms, "generated_at": stamp(now_ms) + "（北京时间）",
@@ -35997,7 +36091,7 @@ class Bot:
                               **CONTROL_FORMS.get(key, {"kind": "number", "group": "高级", "presets": [], "unit": ""}),
                               **({"inforce": in_force[key]} if key in in_force else {})}
                              for key, label, hint in CONTROL_KEYS if key not in hidden],
-                "own_groups": own_groups, "restored": restored, "saved_unseen": len(hidden & set(saved)) if isinstance(saved, dict) else 0,
+                "own_groups": own_groups, "restored": restored, "rev": self.control_rev(), "saved_unseen": len(hidden & set(saved)) if isinstance(saved, dict) else 0,
                 "card_lines": preopen_card_line_rows(self.config),  # 1.155.25: every card's own daily loss line, a row each (cardLines)
                 "scope": sim_scope(self.config), "checks": self.sim_checks(now_ms), "catalog": self.sim_catalog(now_ms),
                 "cadence": {"sim": self.config.sim_seconds, "book": self.config.predict_poll, "cold": self.config.predict_cold_poll},
@@ -36014,21 +36108,24 @@ class Bot:
         action = str(data.get("action") or "")
         if self.config.safe and action in {"set", "reset", "preset"}:
             return {"ok": False, "message": SAFE_NO_SAVE}  # 1.155.44
-        if action in {"set", "reset"} and (why := self.control_mode_unasked(data)):
-            return {"ok": False, "message": why}  # 1.155.44
         if action == "set":
-            return await self.control_kept(self.control_set(data.get("values") if isinstance(data.get("values"), dict) else {}))
+            return await self.control_kept(self.control_set(data.get("values") if isinstance(data.get("values"), dict) else {}, page=data))
         if action == "reset":
-            before = self.control_values()
+            before, after = self.control_values(), Config.from_env(self.config.env)
+            if why := self.control_unasked(data, after):
+                return {"ok": False, "message": why}
+            # 1.155.46 (P1-002): one saved since the question listed what goes — a loss line, say (never in the way of a stop)
+            if "rev" in data and data["rev"] != self.control_rev() and not self.control_stops(after):
+                return {"ok": False, "message": "没有执行：你打开确认框之后，网页设置又改过，和确认框里列的不一样。请看清现在的设置，再点一次。"}
             self.store.delete_keys(["control:env"])
             mark = self.store.mark() if callable(getattr(self.store, "mark", None)) else None
-            self.apply_config(Config.from_env(self.config.env))
+            self.apply_config(after)
             return await self.control_kept({"ok": True, "message": "已清除网页上保存的设置，全部按环境变量运行。" + self.control_changes(before)}, mark)
         if action == "preset":  # 一键搭配: one of CONTROL_PRESETS, saved like any set
             preset = next((p for p in CONTROL_PRESETS if p[0] == str(data.get("name") or "")), None)
             if preset is None:
                 return {"ok": False, "message": "没有这个搭配"}
-            result = self.control_set(dict(preset[3]))
+            result = self.control_set(dict(preset[3]), page=data)
             if result.get("ok"):
                 result["message"] = f"已套用「{preset[1]}」。" + result["message"]
             return await self.control_kept(result)
@@ -36079,7 +36176,7 @@ class Bot:
             return {"ok": False, "message": result["message"] + "\n" + self.control_unkept(why)}
         return result
 
-    def control_set(self, values: dict) -> dict:
+    def control_set(self, values: dict, page: dict | None = None) -> dict:
         """Save the settings given, validated together like the environment. None clears a saved value (the environment's
         applies again); so does "" — except for a CONTROL_CLEARABLE setting the environment gives a value: there "" is
         saved, the empty choice (every market, nothing left out, every source on) standing over the environment's.
@@ -36087,7 +36184,9 @@ class Bot:
         saved value the user did not send is never dropped to let it through (PREOPEN_PRICE_CENTS=45 under saved levels
         48x20,47x40 answered 已保存并生效 while the levels and PREOPEN_AHEAD_MINUTES were deleted). Only a saved value that
         had stopped validating before this request (the saved values pruned alone, as at start-up) is dropped on the way,
-        and the answer names it: a stale value never blocks a save, /live mode off included."""
+        and the answer names it: a stale value never blocks a save, /live mode off included.
+        ``page``: the control page's request it came with (1.155.46): what starts real orders is carried out only as it was asked about
+        (control_unasked). None: a Telegram command, which names what it turns on itself."""
         if self.config.safe:
             # 1.155.44: what is shown and checked against now is not the environment as it will be once it is put right (safe_config)
             return {"ok": False, "message": SAFE_NO_SAVE}
@@ -36152,6 +36251,8 @@ class Bot:
                 else:
                     return {"ok": False, "message": clean_error(error)}
         config = dataclasses.replace(config, env=self.config.env)
+        if page is not None and (why := self.control_unasked(page, config)):
+            return {"ok": False, "message": why}
         before = self.control_values()  # (1.155.17: once — every value was worked out afresh for each key)
         was_picked = self.config.preopen.own_picked
         self.store.put("control:env", saved)

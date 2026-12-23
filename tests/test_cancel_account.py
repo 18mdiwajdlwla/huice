@@ -8,6 +8,15 @@
 - An order somebody here withdrew a moment ago, or placed since, is no stray for a list that still shows it.
 - Requests that hang (Predict's sign-in: twelve seconds a try, each order's removal trying for itself) hold the pre-open mode's
   withdrawal back five seconds at the most; it used to be asked for after them, never once the command was cut off at ninety.
+- 1.155.46, the tenth outside review. P1-003: whatever the command — all (the emergency stop's), account, one order's id — every order
+  whose id is known is asked to be withdrawn before any list, one of unknown state with it: that one waited for the list under every
+  form, "all" for every order. P1-004: each protocol's list is whole, or the reply says it is not; the pre-open mode's snapshot fills
+  in the new protocol's only when that mode read it. OPT-001: the ids an answer names are gone through once, not again for every order
+  on the account. OPT-003: "all" and "account" are no order's id — the pre-open mode's records are not looked through for one.
+- 1.155.46 as well, two independent readings of it: a removal by its id that got no answer is asked for once more by the same command, not
+  twice, and counted as what it is; with requests that hang the command ends in about a minute (it is cut off at a minute and a half): its
+  first pass's removals the whole of what waits for them, a list after them waited for twelve seconds, a pass over it cut at forty-five.
+  And a lock on the pre-open ledger gone within seconds is no pause that "没写进数据库", nor a stop that failed.
 
 Offline. Run: python tests/test_cancel_account.py
 """
@@ -16,6 +25,7 @@ import copy
 import dataclasses
 import pathlib
 import sys
+import time
 import types
 import unittest
 
@@ -58,10 +68,42 @@ def wire(api) -> list[str]:
     return log
 
 
+class Walked(list):
+    """A list that counts how often it is gone through."""
+    walks = 0
+
+    def __iter__(self):
+        self.walks += 1
+        return super().__iter__()
+
+
+class CountedId(str):
+    """An order's id, counting how often one is looked up in (or put into) a set or a dict."""
+    hashes = 0
+
+    def __hash__(self):
+        CountedId.hashes += 1
+        return super().__hash__()
+
+
+class Rows(dict):
+    """The pre-open mode's records, noting which function goes through all of them."""
+    def __init__(self, rows):
+        super().__init__(rows)
+        self.by: list[str] = []
+
+    def values(self):
+        self.by.append(sys._getframe(1).f_code.co_name)
+        return super().values()
+
+
 class CancelAccount(unittest.IsolatedAsyncioTestCase):
     ctl = None
 
     async def asyncTearDown(self):
+        await self.close()
+
+    async def close(self):
         if self.ctl is not None:
             for task in self.ctl.settling.values():
                 task.cancel()
@@ -451,7 +493,92 @@ class CancelAccount(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(text.startswith("❌ 本地记录里没有原策略的挂单；账户挂单列表没读到（HTTP 503: unavailable）"), text)
         self.assertIn("；新协议（/v2）的挂单列表没读到（HTTP 500: v2）", text)
 
-    # --- the other forms are as they were -------------------------------------------------------------------------------------
+    # --- each protocol's list whole, or said not to be (1.155.46, the tenth outside review, P1-004) -------------------------------
+    def new_protocol(self, *ids, listed=None, error=None):
+        """The new protocol's orders ``ids`` resting; its list gives the first ``listed`` of them and says it was cut (None: all of
+        them, whole; ``error``: it cannot be read). The rows, as the pre-open mode's snapshot holds them."""
+        import preopen as P
+        def row(oid):
+            return {"id": oid, "hash": "0x" + oid[-2:] * 32, "marketId": 5001, "positionId": str((7 << 16) | 1), "side": "BID", "status": "OPEN",
+                    "price": str(45 * L.WEI // 100), "amount": str(100 * L.WEI), "amountFilled": "0", "amountRemaining": str(100 * L.WEI)}
+        self.resting = {oid: row(oid) for oid in ids}
+
+        async def predict_orders(status="OPEN", max_pages=None):
+            if error is not None:
+                raise error
+            self.api.predict_orders_complete = listed is None
+            return [dict(r) for r in list(self.resting.values())[:listed]]
+
+        async def remove_predict_orders(asked):
+            gone = [i for i in asked if self.resting.pop(i, None)]
+            return {"removed": gone, "noop": [i for i in asked if i not in gone], "rejected": [], "pending": []}
+        self.api.predict_orders, self.api.remove_predict_orders = predict_orders, remove_predict_orders
+        return [P.v2_row(row(oid)) for oid in ids]
+
+    def snapshot(self, rows, v2: bool, age_s: int = 5):
+        self.ctl.account_rows, self.ctl.account_at, self.ctl.account_v2 = rows, NOW + 1_000 - age_s * 1000, v2
+
+    async def test_a_snapshot_of_the_old_protocol_fills_in_nothing_of_the_new(self):
+        """The review's case: /v2's list stops short of its second order; the pre-open mode's snapshot, five seconds old, never read
+        /v2 (its switch off, no record of that protocol). It was taken for the whole account: "✅ … 确认撤掉 1 张", the other resting."""
+        bot = await self.bot(order=False, preopen=True)
+        self.new_protocol("901", "902", listed=1)
+        self.snapshot([], v2=False)
+        text = await bot.live_cancel_command(["account"], NOW + 1_000)
+        self.assertEqual(sorted(self.resting), ["902"])
+        self.assertTrue(text.startswith("❌ 账户上无记录的挂单 1 张：Predict 确认撤掉 1 张；新协议（/v2）的挂单列表没读完整，这次只读到前 1 张："
+                                        "排在后面的没有撤到，再发一次 /live cancel account"), text)
+        self.assertTrue(bot.live_cancel_failed(text), "no green toast")
+        text = await bot.live_cancel_command(["account"], NOW + 2_000)
+        self.assertEqual(self.resting, {}, "sent once more, the next one is on the list")
+
+    async def test_a_snapshot_that_read_the_new_protocol_fills_it_in(self):
+        bot = await self.bot(order=False, preopen=True)
+        self.snapshot(self.new_protocol("901", "902", listed=1), v2=True)
+        text = await bot.live_cancel_command(["account"], NOW + 1_000)
+        self.assertEqual(self.resting, {})
+        self.assertTrue(text.startswith("✅ 账户上无记录的挂单 2 张（其中 1 张是按预挂 5 秒前的账户快照补上的）：Predict 确认撤掉 2 张"), text)
+
+    async def test_the_new_protocols_list_not_read_the_snapshot_that_has_it(self):
+        bot = await self.bot(order=False, preopen=True)
+        rows = self.new_protocol("901", "902", error=m.RemoteError("HTTP 500: v2"))
+        self.snapshot(rows, v2=True)
+        text = await bot.live_cancel_command(["account"], NOW + 1_000)
+        self.assertEqual(self.resting, {})
+        self.assertTrue(text.startswith("❌ 账户上无记录的挂单 2 张（其中 2 张是按预挂 5 秒前的账户快照补上的）：Predict 确认撤掉 2 张；"
+                                        "新协议（/v2）的挂单列表没读到（HTTP 500: v2）：那边没有记录的挂单只按预挂 5 秒前的账户快照找，"
+                                        "之后挂上的可能没撤到，再发一次 /live cancel account"), text)
+
+    async def test_each_list_is_judged_by_itself(self):
+        """/v1's list cut beside the pre-open mode's thousands, /v2's whole: the snapshot fills in the old protocol's alone — an order of
+        the new one that only the snapshot still names has gone since. Both cut: the snapshot has the one, the reply says the other.
+        No snapshot at all: both said."""
+        async def cut(status="OPEN", **params):
+            self.api.orders_complete = False
+            return []
+        bot = await self.bot(order=False, preopen=True)
+        self.api.open["778"], self.api.orders = stray("778"), cut
+        rows = self.new_protocol("901")
+        gone = self.new_protocol("905") and rows  # (901 has gone since the snapshot: /v2's list, whole, holds 905 alone)
+        self.snapshot([stray("778"), *gone], v2=True)
+        text = await bot.live_cancel_command(["account"], NOW + 1_000)
+        self.assertEqual((self.api.open, self.resting), ({}, {}))
+        self.assertTrue(text.startswith("✅ 账户上无记录的挂单 2 张（其中 1 张是按预挂 5 秒前的账户快照补上的）：Predict 确认撤掉 2 张"), text)
+        bot = await self.bot(order=False, preopen=True)
+        self.api.open["778"], self.api.orders = stray("778"), cut
+        self.new_protocol("901", "902", listed=1)
+        self.snapshot([stray("778")], v2=False)
+        text = await bot.live_cancel_command(["account"], NOW + 1_000)
+        self.assertEqual((self.api.open, sorted(self.resting)), ({}, ["902"]))
+        self.assertTrue(text.startswith("❌ 账户上无记录的挂单 2 张（其中 1 张是按预挂 5 秒前的账户快照补上的）：Predict 确认撤掉 2 张；新协议（/v2）的挂单列表没读完整"), text)
+        self.assertNotIn("账户挂单太多", text, "/v1's part is filled in")
+        self.api.open["778"] = stray("778")
+        self.new_protocol("901", "902", listed=1)
+        self.ctl.account_at = 0
+        text = await bot.live_cancel_command(["account"], NOW + 1_000)
+        self.assertIn("；账户挂单太多，这次只读到前 0 张", text)
+        self.assertIn("；新协议（/v2）的挂单列表没读完整，这次只读到前 1 张", text)
+
     # --- requests that hang -----------------------------------------------------------------------------------------------------
     async def test_the_pre_open_mode_does_not_wait_for_requests_that_hang(self):
         """/live cancel account, /live cancel all, the emergency stop: the model trader's part is given its time, then the pre-open mode's
@@ -538,17 +665,393 @@ class CancelAccount(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(L.SIGN_IN_TRIES.get(), "the command's own")
         self.assertEqual([await request(), await request()], ["timed out 5", "timed out 6"], "nobody else's")
 
-    async def test_cancel_all_reads_its_orders_first_as_before(self):
+    # --- whatever the command: by the ids first (1.155.46, the tenth outside review, P1-003) ------------------------------------
+    def list_hangs(self) -> asyncio.Event:
+        """The account's open list does not answer until the event is set (then it times out)."""
+        gate = asyncio.Event()
+
+        async def orders(status="OPEN", **params):
+            await gate.wait()
+            raise m.RemoteError("timed out")
+        self.api.orders = orders
+        return gate
+
+    async def lost(self, **env):
+        """A bot whose order was withdrawn, the removal not confirmed: its record of unknown state, the order still on the book."""
+        bot = await self.bot(**env)
+        self.rec["live"].update(state="unknown", cancel_sent=NOW, cancel_confirmed=False, events=[])
+        self.rec["status"] = "cancelled"
+        bot.sim_save([(SLOT, self.rec)])
+        return bot
+
+    async def test_an_order_of_unknown_state_goes_by_its_id_before_any_list(self):
+        for word in ("account", "all", "its id"):
+            bot = await self.lost()
+            gate = self.list_hangs()
+            log = wire(self.api)
+            task = asyncio.create_task(bot.live_cancel_command([self.oid if word == "its id" else word], NOW + 1_000))
+            for _ in range(400):
+                if task.done() or "orders" in log or "orders+" in log:
+                    break
+                await asyncio.sleep(0.005)
+            self.assertEqual((log[0], self.api.open), (f"remove {self.oid}", {}), word)
+            self.assertEqual(self.rec["live"]["state"], "done", word)
+            self.assertEqual([e["what"] for e in self.rec["live"]["events"]].count("管理员撤单：状态未知、有订单号的订单，按订单号直接撤"), 1, word)
+            self.assertEqual(task.done(), word != "account", "answered: nothing of its own is left to look for on that list")
+            self.assertEqual(log[1:], ["orders"] if word == "account" else [], word)
+            gate.set()
+            text = await task
+            said = "策略挂单 1 笔（其中 1 笔之前已在撤单、撤单未获确认或状态未知）：Predict 确认撤掉 1 笔"
+            if word == "account":
+                self.assertTrue(text.startswith(f"❌ {said}；账户挂单列表没读到（timed out）"), text)
+            else:
+                self.assertEqual(text, f"✅ {said}\n恒生指数 挂涨")
+
+    async def test_the_stop_waits_for_no_list(self):
+        """The emergency stop (and the page's 撤掉本策略全部挂单), Predict's list not answering: the order is off the book and the stop
+        answers — it waited for that list before it asked for a single removal."""
+        for action, data in (("stop", {}), ("cancel", {"id": "all"})):
+            bot = await self.bot()
+            gate = self.list_hangs()
+            log = wire(self.api)
+            got = await asyncio.wait_for(bot.live_control(action, data), 20)
+            self.assertEqual((log, self.api.open), ([f"remove {self.oid}"], {}), action)
+            self.assertTrue(got["ok"], got)
+            self.assertIn("✅ 策略挂单 1 笔：Predict 确认撤掉 1 笔\n恒生指数 挂涨", got["message"])
+            self.assertNotIn("读取失败", got["message"], "no list was needed: none is said to be missing")
+            gate.set()
+
+    async def test_one_predict_does_not_confirm_is_looked_for_on_the_list(self):
+        """Asked for by its id, Predict has "nothing to remove" and does not know the order (its reads lag): the list, read next, shows
+        it resting — asked for once more, by the same command."""
+        for word in ("account", "all"):
+            bot = await self.lost()
+            remove, order, n = self.api.remove_orders, self.api.order, []
+
+            async def early(ids):
+                n.append(ids)
+                return await remove(ids) if len(n) > 1 else {"removed": [], "noop": list(ids)}
+
+            async def not_yet(oid, hash_=""):
+                return await order(oid, hash_) if len(n) > 1 else None
+            self.api.remove_orders, self.api.order = early, not_yet
+            log = wire(self.api)
+            text = await bot.live_cancel_command([word], NOW + 1_000)
+            sent = [i for i, line in enumerate(log) if line == f"remove {self.oid}"]
+            self.assertEqual((sent[0], len(sent)), (0, 2), f"{word}: {log}")
+            self.assertTrue(all(line == "orders+" for line in log[1:sent[1]]) and sent[1] > 1, f"{word}, the list between the two: {log}")
+            self.assertEqual((self.api.open, self.rec["live"]["state"]), ({}, "done"), word)
+            self.assertTrue(text.startswith("✅ 策略挂单 1 笔（其中 1 笔之前已在撤单、撤单未获确认或状态未知）：Predict 确认撤掉 1 笔"), text)
+
+    async def test_one_predict_knows_nothing_of_is_asked_for_once_and_named(self):
+        bot = await self.lost()
+        self.api.open.clear()
+
+        async def nothing(ids):
+            return {"removed": [], "noop": list(ids)}
+
+        async def order(oid, hash_=""):
+            return None
+        self.api.remove_orders, self.api.order = nothing, order
+        log = wire(self.api)
+        text = await bot.live_cancel_command(["all"], NOW + 1_000)
+        self.assertEqual(log, [f"remove {self.oid}", "orders+"], "one removal")
+        self.assertEqual(self.rec["live"]["state"], "unknown")
+        self.assertTrue(text.startswith("❌ 策略挂单 1 笔") and "，1 笔状态未知（下单或撤单是否生效未知" in text, text)
+
+    async def test_one_with_no_id_is_looked_for_first(self):
+        """Predict never gave it an id: nothing to ask by, nothing said of one — the list, by its hash, names it, and it goes by that."""
+        bot = await self.lost()
+        self.rec["live"].update(order_id=None)
+        self.assertTrue(self.rec["live"].get("hash"))
+        bot.sim_save([(SLOT, self.rec)])
+        log = wire(self.api)
+        text = await bot.live_cancel_command(["all"], NOW + 1_000)
+        self.assertEqual((log[0], log[-1], self.api.open), ("orders+", f"remove {self.oid}", {}), log)
+        events = [e["what"] for e in self.rec["live"]["events"]]
+        self.assertFalse([what for what in events if "按订单号直接撤" in what], events)
+        self.assertTrue([what for what in events if "又找到了" in what], events)
+        self.assertTrue(text.startswith("✅ 策略挂单 1 笔"), text)
+
+    async def test_a_request_already_out_is_left_to_its_path(self):
+        """Its removal on its way on another path: none beside it; that one through and the order still unknown, it is asked for after
+        the list. Its placement still on its way: none at all — the answer withdraws it."""
+        bot = await self.lost()
+        bot.live_cancels.add(self.oid)
+        real, held = self.api.orders, []
+
+        async def orders(status="OPEN", **params):
+            held.append((self.rec["live"]["state"], [e["what"] for e in self.rec["live"]["events"]]))
+            bot.live_cancels.discard(self.oid)
+            await real(status, **params)
+            return []
+
+        async def order(oid, hash_=""):
+            return None
+        self.api.orders, self.api.order = orders, order
+        log = wire(self.api)
+        await bot.live_cancel_command(["all"], NOW + 1_000)
+        self.assertEqual(log, ["orders+", f"remove {self.oid}"], "after the list, the other path's request gone")
+        self.assertEqual((held, self.api.open), ([("unknown", [])], {}), "its record as that path has it, until then")
+        bot = await self.lost()
+        self.api.order = order
+        bot.live_placing.add(SLOT)
+        log = wire(self.api)
+
+        async def empty(status="OPEN", **params):
+            log.append("orders+")
+            return []
+        self.api.orders = empty
+        text = await bot.live_cancel_command(["all"], NOW + 1_000)
+        self.assertEqual((log, sorted(self.api.open), self.rec["live"]["state"]), (["orders+"], [self.oid], "unknown"))
+        self.assertIn("1 笔状态未知", text)
+
+    async def test_cancel_all_asks_for_the_strategys_orders_alone(self):
         bot = await self.bot()
         self.api.open["778"] = stray("778")
         log = wire(self.api)
         text = await bot.live_cancel_command(["all"], NOW + 1_000)
-        self.assertEqual([line for line in log if not line.startswith("orders")], [f"remove {self.oid}"])
-        self.assertEqual(log[-1], f"remove {self.oid}", "after its reads")
+        self.assertEqual(log, [f"remove {self.oid}"], "by its id, no list read")
         self.assertEqual(sorted(self.api.open), ["778"], "the strategy's orders alone")
         self.assertEqual(text, "✅ 策略挂单 1 笔：Predict 确认撤掉 1 笔\n恒生指数 挂涨")
         self.assertEqual(await bot.live_cancel_command(["all"], NOW + 2_000), "没有真实挂单可撤。")
         self.assertEqual(await bot.live_cancel_command([self.oid], NOW + 2_000), f"没有订单号为 {self.oid} 的真实挂单（/live 查看）")
+
+    # --- how long it takes while Predict does not answer (1.155.46) -------------------------------------------------------------------
+    def hang(self, what: str) -> list[str]:
+        """The account's requests of a kind hang: "removals" — the first of them fails after 0.4 s, as one of the client's own does after its
+        twelve, any later one stands for good —, "lists" — for good. The requests as they go out."""
+        seen = []
+        remove, orders = self.api.remove_orders, self.api.orders
+
+        async def removals(ids):
+            seen.append("remove " + ",".join(ids))
+            if "removals" in what:
+                await asyncio.sleep(0.4 if len([w for w in seen if w != "list"]) == 1 else 60)
+                raise m.RemoteError("timed out")
+            return await remove(ids)
+
+        async def lists(status="OPEN", **params):
+            seen.append("list")
+            if "lists" in what:
+                await asyncio.sleep(60)
+            return await orders(status, **params)
+        self.api.remove_orders, self.api.orders = removals, lists
+        return seen
+
+    def quick(self, bot, again: float = 0.2, lists: float = 0.3, whole: float = 0.8) -> None:
+        """The command's times in tenths of a second (what hangs for good is a minute: a pass that is not cut is no matter of a slow machine)."""
+        bot.LIVE_CANCEL_AGAIN_S, bot.LIVE_CANCEL_LIST_S, bot.LIVE_CANCEL_PASS_S = again, lists, whole
+
+    async def test_nothing_answers_each_removal_goes_out_once(self):
+        """Every request hangs: the removals by their ids, then a list waited for LIVE_CANCEL_LIST_S — and no removal after it. They were sent
+        again over a list not read: twice the time, and the command cut off without a word of what it did."""
+        cls = L.LiveBot
+        self.assertEqual((cls.LIVE_CANCEL_AGAIN_S, cls.LIVE_CANCEL_LIST_S, cls.LIVE_CANCEL_PASS_S), (5.0, 12.0, 45.0))
+        for word in ("all", "account", "its id"):
+            for unknown in (False, True):
+                with self.subTest(word, unknown=unknown):
+                    bot = await (self.lost() if unknown else self.bot())
+                    self.quick(bot)
+                    seen = self.hang("removals lists")
+                    text = await asyncio.wait_for(bot.live_cancel_command([self.oid if word == "its id" else word], NOW + 1_000), 20)
+                    self.assertEqual([what for what in seen if what != "list"], [f"remove {self.oid}"])
+                    self.assertEqual("list" in seen, True, "looked for on the list, for its time")
+                    self.assertTrue(text.startswith("❌ 策略挂单 1 笔") and "Predict 确认撤掉 0 笔，1 笔撤单请求尚未发出（下一轮重试" in text, text)
+                    self.assertIn("没等到应答", text, "the list, cut short: said in words")
+                    self.assertNotIn("状态未知（下单或撤单", text)
+                    live = bot.sim_trades()[SLOT]["live"]
+                    self.assertEqual((live["state"], bool(live.get("cancel_sent")), bot.live_cancels), ("cancelling", False, set()), "the step sends it again")
+                    events = [e["what"] for e in live["events"]]
+                    self.assertFalse([what for what in events if "又找到了" in what], "asked for by its id and not answered: not an order found again")
+
+    async def test_refused_at_once_it_is_sent_again_over_a_list_not_read(self):
+        """The removal refused at once (a rate limit, a 502) and the list not to be read either: sent once more, as ever — it is the wait that a
+        second round is spared, not the second try."""
+        for unknown in (False, True):
+            bot = await (self.lost() if unknown else self.bot())
+            self.quick(bot)
+            remove, tries = self.api.remove_orders, []
+
+            async def flaky(ids):
+                tries.append(list(ids))
+                if len(tries) == 1:
+                    raise m.RemoteError("HTTP 502: bad gateway")
+                return await remove(ids)
+            self.api.remove_orders = flaky
+            self.list_down()
+            text = await bot.live_cancel_command(["all"], NOW + 1_000)
+            self.assertEqual((tries, self.api.open), ([[self.oid], [self.oid]], {}), unknown)
+            self.assertIn("Predict 确认撤掉 1 笔", text)
+            self.assertEqual([e["what"] for e in self.rec["live"]["events"]].count("管理员撤单：状态未知的订单又找到了，随即撤单"), 0, unknown)
+
+    async def test_the_removals_alone_hang_and_the_second_round_is_cut(self):
+        """The list answers, no removal does: the pass over it asks for each once more, and is cut LIVE_CANCEL_PASS_S after the command's first
+        request — what the list showed filled is on file, nothing is left marked as on its way, the reply says what is not withdrawn."""
+        for word in ("all", "account"):
+            with self.subTest(word):
+                bot = await self.bot()
+                self.quick(bot)
+                self.api.open[self.oid]["amountFilled"] = str(3 * L.WEI)
+                seen = self.hang("removals")
+                text = await asyncio.wait_for(bot.live_cancel_command([word], NOW + 1_000), 20)
+                self.assertEqual([what for what in seen if what != "list"], [f"remove {self.oid}"] * 2, "asked for once more")
+                self.assertTrue(text.startswith("❌ 策略挂单 1 笔") and "Predict 确认撤掉 0 笔，1 笔撤单请求尚未发出" in text, text)
+                self.assertEqual(bot.live_cancels, set())
+                saved = bot.store.get(f"sim:{SLOT}")
+                self.assertEqual((saved["shares"], [f["shares"] for f in saved["fills"]], saved["live"]["state"], bool(saved["live"].get("cancel_sent"))),
+                                 (3.0, [3.0], "cancelling", False), "on file")
+
+    async def test_the_pass_has_its_time_from_the_commands_first_request(self):
+        """LIVE_CANCEL_PASS_S counts from there — a first round that took all of it leaves the second one a list's time."""
+        for whole, least in ((3.0, 2.95), (0.1, 0.65)):  # (0.4 s of the first round and 0.3 of a list: 0.7)
+            bot = await self.bot()
+            self.quick(bot, whole=whole)
+            self.hang("removals")
+            began = time.monotonic()
+            await asyncio.wait_for(bot.live_cancel_command(["all"], NOW + 1_000), 20)
+            took = time.monotonic() - began
+            self.assertGreater(took, least, whole)
+
+    async def test_a_first_round_answered_in_time_is_followed_by_an_unhurried_pass(self):
+        """Predict answers, if slowly: nothing is cut — a list that takes longer than LIVE_CANCEL_LIST_S is waited for as ever."""
+        bot = await self.lost()
+        self.rec["live"].update(order_id=None)  # (no id: the list has to be asked)
+        bot.sim_save([(SLOT, self.rec)])
+        self.quick(bot, again=0.2, lists=0.05, whole=0.1)
+        orders = self.api.orders
+
+        async def slow(status="OPEN", **params):
+            await asyncio.sleep(0.3)
+            return await orders(status, **params)
+        self.api.orders = slow
+        text = await bot.live_cancel_command(["all"], NOW + 1_000)
+        self.assertEqual(self.api.open, {})
+        self.assertTrue(text.startswith("✅ 策略挂单 1 笔"), text)
+
+    async def test_the_accounts_two_lists_are_waited_for_as_long_each(self):
+        """/live cancel account: after removals that hung, the old protocol's list and the new one's are given LIVE_CANCEL_LIST_S each, and the
+        reply names the one that did not answer; after removals that were answered each takes as long as it takes."""
+        async def slow(plain, seconds):
+            await asyncio.sleep(seconds)
+            return await plain("OPEN")
+        for hung, old_s, new_s, unread in ((True, 60.0, 0.0, ["账户"]), (True, 0.0, 60.0, ["新协议"]), (True, 60.0, 60.0, ["账户", "新协议"]), (False, 0.4, 0.4, [])):
+            with self.subTest(hung=hung, unread=unread):
+                bot = await self.bot(preopen=True)
+                self.quick(bot, lists=0.3 if hung else 0.05)
+                self.new_protocol("901")
+                self.ctl.account_at = 0  # (no snapshot to fill a list in)
+                if hung:
+                    self.hang("removals")
+                whole, new, wanted = self.api.orders, self.api.predict_orders, []
+
+                async def orders(status="OPEN", **params):
+                    if params:  # (the pass over the records: its own read)
+                        return await whole(status, **params)
+                    wanted.append("old")
+                    return await slow(whole, old_s)  # (sixty seconds: cut, or the command below is)
+
+                async def predict_orders(status="OPEN", max_pages=None):
+                    wanted.append("new")
+                    return await slow(new, new_s)
+                self.api.orders, self.api.predict_orders = orders, predict_orders
+                began = time.monotonic()
+                text = await asyncio.wait_for(bot.live_cancel_command(["account"], NOW + 1_000), 20)
+                took = time.monotonic() - began
+                self.assertEqual(wanted, ["old", "new"])
+                self.assertEqual("账户挂单列表没读到（没等到应答）" in text, "账户" in unread, text)
+                self.assertEqual("新协议（/v2）的挂单列表没读到（没等到应答）" in text, "新协议" in unread, text)
+                self.assertEqual(sorted(self.resting), ["901"] if "新协议" in unread else [], "what the lists show is withdrawn")
+                if not hung:
+                    self.assertGreater(took, 0.75)
+                    self.assertTrue(text.startswith("✅ 策略挂单 1 笔"), text)
+                await self.close()
+                self.ctl = None
+
+    # --- what is looked through, and how often (OPT-001, OPT-003) ---------------------------------------------------------------
+    @staticmethod
+    def counted(bot) -> list:
+        """The withdrawal of orders without a record, its answers' "removed" counting how often each is gone through."""
+        real, answers = bot.live_remove_unrecorded, []
+
+        async def spy(ids, v2, **how):
+            result = await real(ids, v2, **how)
+            result["removed"] = Walked(result["removed"])
+            answers.append(result["removed"])
+            return result
+        bot.live_remove_unrecorded = spy
+        return answers
+
+    async def test_the_accounts_other_orders_are_dropped_by_one_pass_over_the_answer(self):
+        """A set of the whole answer was made for every order still listed: three thousand held the bot 0.1–0.3 s."""
+        walks = []
+        for n in (4, 60):
+            bot = await self.bot(order=False)
+            rows = [stray(str(9_000 + k), f"0x{9_000 + k:x}") for k in range(n)]
+            self.api.open.update({r["id"]: r for r in rows})
+            bot.live_note_unknown(rows, NOW)
+            self.assertEqual(len(bot.live_unknown_open), n)
+            remove = self.api.remove_orders
+
+            async def one_stays(ids, remove=remove):
+                got = await remove([i for i in ids if i != "9000"])
+                return {"removed": got["removed"], "noop": [*got.get("noop", []), *(i for i in ids if i == "9000")]}
+            self.api.remove_orders = one_stays
+            answers = self.counted(bot)
+            text = await bot.live_cancel_command(["account"], NOW + 1_000)
+            self.assertIn(f"账户上无记录的挂单 {n} 张：Predict 确认撤掉 {n - 1} 张，1 张称无需撤", text)
+            self.assertEqual([u["id"] for u in bot.live_unknown_open], ["9000"], "those withdrawn off the list, the other kept")
+            walks.append(answers[0].walks)
+        self.assertEqual(walks[0], walks[1], "as often for sixty orders as for four")
+
+    async def test_the_sweep_goes_through_its_answer_and_its_ids_once(self):
+        walks, looked = [], []
+        for n in (5, 40):
+            bot = await self.bot(order=False)
+            row = lambda k, mid: {"id": str(k), "status": "OPEN", "amount": "1", "market": {"id": mid}, "order": {"tokenId": "1011", "hash": f"0x{k:x}"}}
+            rows = [row(7_000 + k, "101") for k in range(n)] + [row(8_000 + k, "555") for k in range(n)]  # (the second half: another market's, a manual order's)
+            bot.live_known_markets = lambda: ({"101": "恒生指数"}, {})
+            notes = []
+            bot.live_notify = lambda text, key="", notes=notes: notes.append(text)
+            bot.live_note_unknown(rows, NOW - 200_000)
+            bot.live_unknown_first = {CountedId(i): at for i, at in bot.live_unknown_first.items()}
+            gone = {str(7_000 + k) for k in range(0, n, 5)}
+
+            async def remove(ids, gone=gone):
+                return {"removed": [i for i in ids if i in gone], "noop": [i for i in ids if i not in gone]}
+            self.api.remove_orders = remove
+            answers, CountedId.hashes = self.counted(bot), 0
+            await bot.live_orphan_sweep(NOW)
+            looked.append(CountedId.hashes / n)
+            walks.append(answers[0].walks)
+            left = [str(8_000 + k) for k in range(n)]
+            self.assertEqual(([u["id"] for u in bot.live_unknown_open], [str(i) for i in bot.live_unknown_first]), (left, left), "answered either way: off both lists")
+            self.assertEqual([o["id"] for o in bot.live_orphans], sorted(gone))
+            self.assertIn(f"撤掉 {len(gone)} 张", notes[-1])
+            self.assertIn(f"Predict 称 {n - len(gone)} 张无需撤", notes[-1])
+        self.assertEqual(walks[0], walks[1], "the answer: as often for forty orders as for five")
+        self.assertLess(looked[1], 1.5 * looked[0], "each id: as often for forty orders as for five")
+
+    async def test_all_and_account_are_no_orders_id(self):
+        """Each looked through every record of the pre-open mode (tens of thousands) for an order called "all"; an order's id still
+        finds its window, and withdraws that window's two."""
+        for word in ("all", "account"):
+            bot = await self.bot(order=False, preopen=True)
+            self.ctl.ledger.rows = asked = Rows(self.ctl.ledger.rows)
+            text = await bot.live_cancel_command([word], NOW + 1_000)
+            self.assertNotIn("live_cancel_both", asked.by, word)
+            self.assertIn("已请求撤销预挂单，预挂模式已暂停。", text)
+            self.assertEqual((self.quoted(), self.ctl.manual_pause), ([], True), word)
+            await self.close()
+        bot = await self.bot(order=False, preopen=True)
+        self.ctl.ledger.rows = asked = Rows(self.ctl.ledger.rows)
+        mine = sorted(str(o["id"]) for o in self.pairs[1]["orders"].values())
+        others = sorted(str(o["id"]) for o in self.pairs[0]["orders"].values())
+        self.assertEqual(self.quoted(), sorted(mine + others))
+        text = await bot.live_cancel_command([mine[0]], NOW + 1_000)
+        self.assertEqual(asked.by.count("live_cancel_both"), 1)
+        self.assertTrue(text.startswith("已请求撤销该场双边预挂单，预挂模式已暂停。\n"), text)
+        self.assertEqual((self.quoted(), self.ctl.manual_pause), (others, True), "that window's two, and no other's")
 
 
 if __name__ == "__main__":
