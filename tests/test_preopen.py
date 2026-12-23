@@ -2478,7 +2478,7 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
         ctl, api, _ = controller()
         await ctl.place_pair(p.candidate(market(), NOW, ctl.owner.config, ctl.settings))
         bot = L.LiveBot.__new__(L.LiveBot)
-        bot.preopen = ctl
+        bot.preopen, bot.config = ctl, ctl.owner.config
         async def normal_cancel(*args): return "normal orders: none"
         bot._live_cancel_command = normal_cancel
         message = await bot.live_cancel_command(["all"], NOW)
@@ -3568,7 +3568,7 @@ class PreopenTests(unittest.IsolatedAsyncioTestCase):
                 return {"removed": list(ids), "noop": []}
         bot = L.LiveBot.__new__(L.LiveBot)
         bot.preopen, bot.sim_trades, bot.stopping, bot.store = ctl, (lambda: {}), asyncio.Event(), m.Store(":memory:")
-        bot.live, bot.live_unknown_open = types.SimpleNamespace(ready=True, api=LiveApi()), []
+        bot.live, bot.live_unknown_open = types.SimpleNamespace(ready=True, signed_in=True, api=LiveApi()), []
         text = await bot._live_cancel_command(["account"], NOW)
         self.assertEqual(bot.live.api.removed, ["999"])
         self.assertIn("账户上无记录的挂单 1 张：Predict 确认撤掉 1 张", text)

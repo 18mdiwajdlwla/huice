@@ -187,7 +187,11 @@ MAX_ATTEMPTS = 5       # a window's quotes that ended by its own failure, at mos
 # are counted afresh from the records at the start: 3 or 4 is under 5), the refused ones REFUSED_RETRY_MS after their refusal as before
 BULK_MIN_IDS = 40        # more orders than this to withdraw at once (a pause, a settings change, the mode off) go in batches that wait out a rate limit (1.141.0)
 BULK_WORKERS = 4         # ...holding at most this many of the cancel client's requests (live.PredictApi.PARALLEL: one left for a window at its cancel time)
-CANCEL_PARALLEL = 8      # 1.155.41: a cancel time's batches, this many side by side (remove_pairs' one-try withdrawals; the cancel clients' gates)
+CANCEL_PARALLEL = 8      # 1.155.41: a cancel time's batches, this many side by side (remove_pairs' one-try withdrawals)
+CANCEL_SINGLES = 8       # 1.155.44: ...the single orders' removals (cancel_pair), this many at a time (the gate's eight, shared with the batches, before)...
+CANCEL_SLOTS = 32        # ...and the cancel clients' requests in flight: two rounds of batches (the second asked for while the first is unanswered), the singles, the reads
+CANCEL_ANSWER_S = 4      # 1.155.44: a removal in its window's last stretch waits this long for its answer (12 s before: live.API_TIMEOUT) — 0.2-0.6 s as a rule
+CANCEL_LOOK_S = 0.02     # 1.155.44: the cancellation loop waits for the withdrawals it began no longer than its turn's sleep — this long at the least (answers)
 CANCEL_TURN_S = 0.5      # the cancellation loop's turn comes round this often (its housekeeping, the looks due, the retries)...
 CANCEL_WAKE_MIN_S = 0.002  # ...and sooner for a resting pair's cancel time (Controller.cancel_nap, 1.155.41) — never sooner than this after a turn
 SKIPPED_KEEP = 2000      # 1.155.18 (P2-16): the windows not placed kept (Controller.skipped: the status names the last three) — half go past it
@@ -1134,8 +1138,10 @@ def safe_api(base: str, key: str, wallet: Any, before_send: Any = None, shared: 
                 note(kind, until)
 
         async def send(self, method: str, path: str, payload: Any, timeout: int) -> bytes:
-            if core.predict_tail(path) == "/orders" and method == "POST" and before_send is not None:
-                why = before_send(payload)
+            if core.predict_tail(path) == "/orders" and method == "POST":
+                # (1.155.44: live.ORDERS_SHUT here too — said by PredictApi.send, its refusal read as an answer gone missing: the order's
+                # money and its window held until its end, though nothing had left)
+                why = live.ORDERS_SHUT or (before_send(payload) if before_send is not None else "")
                 if why:
                     raise NotSent(why)
             # the bot's own request path (its headers, its pooled connections: a plain request without them is refused with a 403
@@ -2731,13 +2737,18 @@ async def read_order(api: Any, order: dict, pair: dict, digest: str | None = Non
     return await api.order(oid, digest)
 
 
-async def remove_one(api: Any, oid: str, pair: dict) -> dict:
+async def remove_one(api: Any, oid: str, pair: dict, wait_s: float | None = None) -> dict:
     """One order withdrawn by its id: POST /v2/orders/remove for a record on Predict's new protocol (1.155.38: its "pending" — accepted,
     not yet confirmed — not taken for removed: the order may still match until the book confirms it; read and withdrawn again on the
-    pair's next try), POST /v1/orders/remove for the rest."""
-    if pair_v2(pair):
-        return await api.remove_predict_orders([str(oid)])
-    return await api.remove_orders([oid])
+    pair's next try), POST /v1/orders/remove for the rest. ``wait_s``: its answer waited for that long (live.REMOVE_WAIT), not live.API_TIMEOUT."""
+    import live
+    token = live.REMOVE_WAIT.set(wait_s)
+    try:
+        if pair_v2(pair):
+            return await api.remove_predict_orders([str(oid)])
+        return await api.remove_orders([oid])
+    finally:
+        live.REMOVE_WAIT.reset(token)
 
 
 def merge_removals(results: list[dict]) -> dict:
@@ -4618,8 +4629,9 @@ class Controller:
         # placement requests are queued or their HTTP responses are slow.
         self.cancel_api = safe_api(live.API_BASES[owner.config.live_chain], key, owner.live.wallet, None, shared)
         # 1.155.41: ...CANCEL_PARALLEL of its requests in flight: a cancel time's batches go side by side (remove_pairs) — with
-        # five (PredictApi.PARALLEL) the sixth would stand a round trip behind the first
-        self.cancel_api.gate = asyncio.Semaphore(CANCEL_PARALLEL)
+        # five (PredictApi.PARALLEL) the sixth would stand a round trip behind the first. 1.155.44: CANCEL_SLOTS — eight requests
+        # Predict left unanswered (single orders' removals, reads) held every slot for their whole timeout, a cancel time's behind them
+        self.cancel_api.gate = asyncio.Semaphore(CANCEL_SLOTS)
         # 1.141.1: the batch withdrawals have a client of their own: a window's cancel at its cancel time and the final reads keep
         # the cancel client's slots (four batches of hundreds held them for seconds)
         self.bulk_api = safe_api(live.API_BASES[owner.config.live_chain], key, owner.live.wallet, None, shared)
@@ -4666,7 +4678,7 @@ class Controller:
             client.gate = asyncio.Semaphore(FIRST_PARALLEL)
             self.more.append(client)
             self.more_cancel[id(client)] = safe_api(live.API_BASES[owner.config.live_chain], extra, owner.live.wallet, None, client)
-            self.more_cancel[id(client)].gate = asyncio.Semaphore(CANCEL_PARALLEL)  # (1.155.41: as the mode's own cancel client — cancel_now sends there while that one cools down)
+            self.more_cancel[id(client)].gate = asyncio.Semaphore(CANCEL_SLOTS)  # (1.155.41: as the mode's own cancel client — cancel_now sends there while that one cools down)
         self.more_made = list(self.more)  # (the tests put their own in: used whatever the api)
         self.more_off: dict[int, tuple[float, str]] = {}  # id(client) -> (monotonic until, why): a key that refused a request outright (more_refused)
         self.more_warm: asyncio.Task | None = None  # those clients' sign-ins, kept fresh (more_keep_warm)
@@ -4716,6 +4728,13 @@ class Controller:
         # for the other, still under way (a set): the loop sent its removals again beside it
         self.bulk_slugs: collections.Counter = collections.Counter()
         self.bulk_task: asyncio.Task | None = None  # the closing pairs' withdrawal in batches (a settings change: many at once), beside the loop
+        # 1.155.44 (the read-only audit, P2-004): the cancellation loop's own withdrawals under way, each a task (beside) -> its pairs; and the
+        # pairs a one-try withdrawal has asked for and not heard of yet (asked_lately): slug -> (when it was sent, whose mark)
+        self.asides: dict[asyncio.Task, list[dict]] = {}
+        self.asking: dict[str, tuple[int, object]] = {}
+        self.portion: set[str] = set()  # ...the pairs of a stopped card due() handed out this turn, not at their cancel time yet
+        self.portion_task: asyncio.Task | None = None  # ...and the withdrawal of the last such portion
+        self.singles = asyncio.Semaphore(CANCEL_SINGLES)
         self.bulk_progress: dict = {}  # the batch withdrawal under way (live.remove_in_batches), for the status
         self.bulk_last: dict = {}  # ...and the last one's figures
         self.winding = ""  # why the mode winds down (switched off with orders out): every order withdrawn, the final fills read, then it stops itself
@@ -5308,7 +5327,7 @@ class Controller:
         if self.manual_pause:
             return "本模式已手动暂停（/preopen resume 恢复）"
         if c.live_mode != "on" or not c.live_allowed:
-            return "真实交易未开启"
+            return getattr(c, "safe_head", "") or "真实交易未开启"  # (1.155.44: the safe mode names itself)
         if reason := self.owner.live_paused() or self.owner.live_killed():
             return reason
         cap, line = c.live_max_daily_loss_usd, self.loss_line()
@@ -5318,10 +5337,11 @@ class Controller:
         return self.loss_stop(mine) if line else ""  # 1.155.12: this mode's own loss line (PREOPEN_MAX_DAILY_LOSS_USD)
 
     def blocked(self) -> str:
-        """Why nothing new goes out: stopping, an operator's stop (withdrawing), or the account not verified yet."""
+        """Why nothing new goes out: stopping, an operator's stop (withdrawing), the bot's token asked about again (1.155.44,
+        LiveBot.telegram_doubt: seconds, at a start — what rests is withdrawn at its time meanwhile), or the account not verified yet."""
         if self.stopped():
             return "进程或预挂模式停止中"
-        if why := self.withdrawing():
+        if why := self.withdrawing() or getattr(self.owner, "telegram_doubted", ""):
             return why
         return "账户未就绪" if not self.owner.live.ready else ""
 
@@ -6001,15 +6021,15 @@ class Controller:
                 return now_ms - seg_open >= 5 * 60_000 and local.time() < core.closing_auction_start(rolling.exchange, local.date())
         return False
 
-    async def check_cards(self, now_ms: int) -> tuple[list, set] | None:
+    async def check_cards(self, now_ms: int) -> None:
         """The stock cards' holds (card_hold), every CARD_CHECK_MS: a card held has its resting pairs withdrawn (quoted again
-        once the hold lifts: supersedable), and the discovery and the placement pass its windows by meanwhile. 1.155.18 (the sixth
-        outside audit, P2-05): (the pairs withdrawn, the ids a rate limit left unsent) — the cancellation loop sends those as it
-        sends what its own withdrawal left (pressed: in batches, at once); they waited their pair's retry, 15 s on and more."""
-        withdrawn: list = []
-        left: set = set()
+        once the hold lifts: supersedable), and the discovery and the placement pass its windows by meanwhile. 1.155.44: each card's
+        withdrawal is the cancellation loop's own (beside), and what a rate limit left of it the loop takes on as it does any
+        other's (asides_done, pressed: in batches, at once; 1.155.18, the sixth outside audit, P2-05: those had waited their
+        pair's retry, 15 s on and more)."""
+        jobs: list[asyncio.Task] = []
         if now_ms - self.card_checked_ms < CARD_CHECK_MS:
-            return withdrawn, left
+            return
         self.card_checked_ms = now_ms
         for rolling in core.preopen_cards():
             # Audit PRE-ZHIPU-HALT: a card is passed over only when it has no exchange (the round-the-clock cards: nothing to
@@ -6025,12 +6045,11 @@ class Controller:
                 active = [p for p in self.ledger.rows.values() if p["phase"] == "active" and p.get("key") == rolling.key
                           and p["start_ms"] - now_ms <= CARD_HOLD_NEAR_MS]  # the next hour's windows: a day's quotes are not thrown away over a halt
                 if active:
-                    got = await self.cancel_many(active, why, free=True, patient=False)  # (1.155.14, A2: inside the loop's turn — one try each, as there)
-                    withdrawn += active
-                    left |= set((got or {}).get("left") or ())
+                    # (1.155.14, A2: inside the loop's turn — one try each, as there; 1.155.44: beside it, as there)
+                    jobs.append(self.beside(self.cancel_many(active, why, free=True, patient=False), active))
             else:
                 self.card_holds.pop(rolling.key, None)
-        return withdrawn, left
+        await self.answers(*jobs)
 
     def before_send(self, body: dict) -> str:
         # 1.154.85 (an outside audit, 11-28): the first key's cooldown refuses an order only while none of the mode's further keys is
@@ -7769,7 +7788,10 @@ class Controller:
                         continue
                 pair.setdefault("cancel_sent_ms", self.now())
                 try:
-                    result = await remove_one(self.cancel_now(), order["id"], pair)  # (1.155.38: /v2 for a Predict-protocol record)
+                    async with self.singles:  # (1.155.38: /v2 for a Predict-protocol record)
+                        # 1.155.44: in its last stretch the answer waited for as a cancel time's batch waits (CANCEL_ANSWER_S); past it, the
+                        # orders expired and only the books to close, as ever: a Predict slow to answer is heard out
+                        result = await remove_one(self.cancel_now(), order["id"], pair, CANCEL_ANSWER_S if self.in_sprint(pair) else None)
                 except Exception as error:
                     # 1.155.14 (an independent re-check of A1): a removal that failed (a cooldown, a 5xx, a timeout) is noted as a
                     # failed look-up is — the pair's other order still withdrawn this pass, the pair booked below (its next try:
@@ -8136,6 +8158,8 @@ class Controller:
             for oid in removed:
                 if oid in by_id:
                     pair, order = by_id[oid]
+                    if order["state"] in TERMINAL:
+                        continue  # (1.155.44: another withdrawal of it, or a read of its record, was answered first)
                     self.off_book(order)
                     pair.setdefault("cancel_done_ms", self.now())
                     touched[pair["slug"]] = pair
@@ -8147,7 +8171,15 @@ class Controller:
                 self.error = f"撤单确认后记录写不进数据库（{why}）：接着撤，改为不写记录直接撤（下次启动时按 Predict 核对）"
         slugs = {p["slug"] for p in pairs}
         self.bulk_slugs.update(slugs)
+        mark = (self.now(), object())
+        if not patient:
+            self.asking.update(dict.fromkeys(slugs, mark))  # 1.155.44: sent now, once each (asked_lately)
         limit = self.remove_limit()
+
+        def answer_s(ids: list[str]) -> float | None:
+            """1.155.44: how long a one-try batch waits for its answer — CANCEL_ANSWER_S with an order in its last stretch in it; a
+            pause's or a card's hold's, hours ahead: live.API_TIMEOUT as before (hundreds of ids may take Predict seconds)."""
+            return CANCEL_ANSWER_S if any(i in by_id and self.in_sprint(by_id[i][0]) for i in ids) else None
         result: dict = {"removed": [], "noop": [], "unanswered": [], "failed": [], "left": [], "errors": [], "requests": 0, "limited": 0, "seconds": 0.0}
         # (1.155.14, A2: and a big one the cancellation loop now sends one try each — the status says it, as when it went patient)
         progress: dict | None = {} if by_id and (patient or len(by_id) > BULK_MIN_IDS) else None
@@ -8164,12 +8196,15 @@ class Controller:
                 result = await self.remove_ids(  # (1.155.38: a Predict-protocol record's ids under /v2, the rest as before)
                     self.bulk_now() if patient else self.cancel_now(), list(by_id), {oid for oid, (p, _) in by_id.items() if pair_v2(p)},
                     workers=workers, patient=patient, deadline=time.monotonic() + deadline_s if deadline_s else None,
-                    stop=self.owner.stopping.is_set, on_answer=answered, progress=progress, now_ms=self.now)
+                    stop=self.owner.stopping.is_set, on_answer=answered, progress=progress, now_ms=self.now,
+                    answer_s=None if patient else answer_s)
         finally:
             self.bulk_slugs.subtract(slugs)
             for slug in slugs:
                 if self.bulk_slugs[slug] <= 0:
                     del self.bulk_slugs[slug]
+                if self.asking.get(slug) is mark:
+                    del self.asking[slug]
             save = getattr(self.owner, "live_remove_saved", None)
             if callable(save):
                 with contextlib.suppress(Exception):
@@ -8223,7 +8258,7 @@ class Controller:
     def rest_cleared(self, now_ms: int) -> bool:
         """Winding down: no order of this mode can be on the book (withdrawn, ended, or past its signed expiry) and every
         withdrawn one's final fills are read — or FINALS_WAIT_MS after nothing could rest (the rest read at the next start)."""
-        if self.bulk_task is not None and not self.bulk_task.done():
+        if (self.bulk_task is not None and not self.bulk_task.done()) or self.asides:
             return False
         rows = [p for p in self.ledger.pending() if not p.get("accounted")]
         if any(p["phase"] == "active" or resting_orders(p, now_ms) for p in rows):
@@ -8312,6 +8347,7 @@ class Controller:
         blocked = bool(self.withdrawing())  # an operator's stop withdraws the active pairs; not the stop itself (on_stop decides), not an account not verified yet
         stops = self.card_stop_until  # 1.155.24: a card its own loss line stopped — its windows that start before the day's end (card_stopped), the others left resting
         out, stopped = [], []
+        self.portion = set()
         soonest = float("inf")  # 1.155.41: the soonest cancel time still ahead (next_cancel_ms: the loop wakes for it, cancel_nap)
         for p in self.ledger.pending():  # (1.154.20: the records not accounted — this runs twice a second)
             if p.get("accounted"):
@@ -8333,15 +8369,60 @@ class Controller:
                 if stops and int(p["start_ms"]) < stops.get(str(p.get("key") or ""), 0):
                     stopped.append(p)
         self.next_cancel_ms = soonest
-        if stopped:
+        # (1.155.44: the next portion once the last one has been answered, as when the loop waited for it: handed out every turn they
+        # queued at the key's pace, and a window at its cancel time behind them — six seconds, past its orders' signed expiry)
+        if stopped and (self.portion_task is None or self.portion_task.done()):
             # 1.155.24: one round of the batch withdrawal's requests a pass, the soonest window first; the rest at the next
             # passes, half a second apart. A card's whole day taken in one pass (BTC 5-minute stopped at ten in the morning: some
             # 2,000 pairs — 44 requests of 99 ids, four at a time) held this loop for its eleven rounds: seconds in which no other
             # card's window reaching its cancel time was looked at, its orders left to their signed expiry. (The stock cards'
             # hold withdraws the next hour's alone: check_cards.) A far window off the book a few seconds later loses nothing
             stopped.sort(key=lambda p: p["cancel_ms"])
-            out += stopped[:self.card_stop_batch()]
+            stopped = stopped[:self.card_stop_batch()]
+            self.portion = {p["slug"] for p in stopped}
+            out += stopped
         return sorted(out, key=lambda p: p["cancel_ms"])
+
+    def beside(self, work: Any, pairs: list[dict]) -> asyncio.Task:
+        """1.155.44 (the read-only audit, P2-004): a withdrawal of the cancellation loop's own as a task beside it. The loop waited for each
+        one's answers: a request Predict left unanswered held it for its whole timeout, twelve seconds — the windows reaching their
+        cancel time meanwhile were not looked at, nor was one in its last stretch asked again, and their orders stood into the
+        start or to their signed expiry. ``pairs``: those the loop goes on with once it has ended (asides_done)."""
+        task = asyncio.create_task(work, name="preopen-withdraw")
+        self.asides[task] = pairs
+        return task
+
+    async def answers(self, *tasks: asyncio.Task) -> None:
+        """The loop's wait for the withdrawals it has just begun: till they are answered — as a rule within the wait, and the turn goes
+        on with what they left as it always did — but no longer than its sleep would last (cancel_nap: half a second, or till
+        the next cancel time). One not answered by then goes on beside the loop; the turn after its end takes it up."""
+        if tasks:
+            await asyncio.wait(tasks, timeout=max(CANCEL_LOOK_S, self.cancel_nap()))
+
+    def asides_done(self) -> tuple[list[dict], set]:
+        """The withdrawals that have ended by now: the pairs of theirs that still have an order out, and the ids a rate limit left
+        unsent. One that ended in an error raises it here: the loop ends with it, as it did when it waited for them itself."""
+        pairs, left = [], set()
+        for task in [t for t in self.asides if t.done()]:
+            mine = self.asides.pop(task)
+            if not task.cancelled():
+                left |= set((task.result() or {}).get("left") or ())
+                pairs += [p for p in mine if p["phase"] != "active" and removable_ids(p)]
+        return pairs, left
+
+    def asked_lately(self, pair: dict) -> bool:
+        """Whether a removal of the pair's orders is out, sent less than SPRINT_MS ago and not answered yet (remove_pairs, one try
+        each): not asked for again before that — and then again, whether the first is ever answered or not."""
+        mark = self.asking.get(pair["slug"])
+        return mark is not None and self.now() - mark[0] < SPRINT_MS
+
+    async def cancel_rest(self) -> None:
+        """The cancellation loop's sleep between two turns (cancel_nap) — ended early by the first of its withdrawals under way to
+        end: what that one left is the next turn's, at once."""
+        if self.asides:
+            await asyncio.wait(list(self.asides), timeout=self.cancel_nap(), return_when=asyncio.FIRST_COMPLETED)
+        else:
+            await asyncio.sleep(self.cancel_nap())  # (1.155.41: half a second, or till the next cancel time when that is sooner)
 
     def cancel_nap(self) -> float:
         """1.155.41: how long the cancellation loop sleeps before its next turn — CANCEL_TURN_S as ever, cut short to the soonest
@@ -9206,6 +9287,17 @@ class Controller:
             await asyncio.sleep(self.settings.poll)
 
     async def cancellation_loop(self) -> None:
+        """The withdrawals at their time, the retries, the housekeeping: a turn every half second (cancellation_turns). The loop's own
+        withdrawals still under way (asides, 1.155.44) end with it, as the one it waited for did."""
+        try:
+            await self.cancellation_turns()
+        finally:
+            asides, self.asides = list(self.asides), {}
+            for task in asides:
+                task.cancel()
+            await asyncio.gather(*asides, return_exceptions=True)
+
+    async def cancellation_turns(self) -> None:
         while not self.stopped():
             self.unpark()
             now = self.now()
@@ -9221,8 +9313,7 @@ class Controller:
                 self.rate_samples.append((now, calls))
             self.note_speed(now)
             self.fast_watch()
-            carded = await self.check_cards(now)
-            card_pairs, card_left = carded if carded else ([], set())
+            await self.check_cards(now)
             self.note_cooldown()
             yielding = self.yielding() > 0  # 1.154.23: the housekeeping after the rule taker's seconds (the cancels at their time go on)
             if now - self.stuck_checked_ms >= 60_000 and not yielding:
@@ -9231,11 +9322,18 @@ class Controller:
             self.check_loss_stop(now)  # 1.155.12: this mode's own loss line kept / lifted (withdrawing judges by it: due withdraws below)
             self.check_card_stops(now)  # 1.155.24: ...and each card's own (card_stopped: due withdraws that card's windows of the day below)
             due = self.due(now)
-            if card_left:  # (1.155.18, P2-05: a halt's withdrawal a rate limit left in part — taken on below, as this turn's own)
-                due += [p for p in card_pairs if p not in due and p["phase"] != "active" and p["slug"] not in self.cancelling]
+
+            def also(pairs: list[dict]) -> list[dict]:
+                # (one whose reconcile runs already too: in its last stretch the loop asks for the removal again itself, below — a
+                # reconcile asks for one order after the other, and the second stands until the first is answered)
+                have = {p["slug"] for p in due}
+                return [p for p in pairs if p["slug"] not in have]
+            # 1.155.44: the loop's withdrawals that have ended since the last turn, a card's hold's just now included (asides_done): what
+            # they left is this turn's to take on
+            ended, left = self.asides_done()  # (left, 1.155.14: the ids a withdrawal could not send — a rate limit)
+            due += also(ended)
             if due:
                 active = [p for p in due if p["phase"] == "active"]
-                left: set = set(card_left)  # (1.155.14: the ids this turn's own withdrawal could not send — a rate limit)
                 if active:
                     # 1.155.14 (an outside audit, 12-07: A2): one try each (patient=False), however many are due. More than BULK_MIN_IDS
                     # went patient here, awaited by this loop: a cooldown waited out, a failed batch tried again and split, with no
@@ -9243,15 +9341,26 @@ class Controller:
                     # What one try leaves, the loop takes on as it always took on a closing pair's, from this turn on: a window in
                     # its last stretch every SPRINT_MS (sprint, below), the rest in batches beside this loop (bulk_task) or each
                     # by its own reconcile (remove_pairs, book_due)
-                    withdrawn = await self.cancel_many(active, "到时撤单或真实交易暂停", free=True, patient=False)
-                    left |= set(withdrawn.get("left") or ())
+                    # 1.155.44: ...and it no longer waits for Predict's answers past its own sleep (answers). A stopped card's portion is
+                    # a withdrawal of its own, behind the windows at their cancel time (theirs ends with their own answers)
+                    jobs = []
+                    for part in ([p for p in active if p["slug"] not in self.portion], [p for p in active if p["slug"] in self.portion]):
+                        if part:
+                            jobs.append(self.beside(self.cancel_many(part, "到时撤单或真实交易暂停", free=True, patient=False), part))
+                            if part[0]["slug"] in self.portion:
+                                self.portion_task = jobs[-1]
+                    await self.answers(*jobs)
+                    ended, unsent = self.asides_done()
+                    left |= unsent
+                    due += also(ended)  # (theirs are in due already — but for a pair still being placed as the turn began: see due)
                 # 1.141.1: a window in its last stretch (past its cancel time, before its signed expiry) with an order still out is
                 # removed from here, one try every SPRINT_MS — never queued behind the final reads a big withdrawal left
                 # (1.155.18, the sixth outside audit, P2-05: a batch's hold included — a window past its cancel time in a batch that waits out
                 # its key's cooldown, or sends its turn last, stood on the book into its start meanwhile; a removal sent twice is a noop)
-                sprint = [p for p in due if p["phase"] != "active" and self.in_sprint(p) and removable_ids(p)]
+                # (1.155.44: one asked for a moment ago and not answered yet waits its SPRINT_MS: asked_lately)
+                sprint = [p for p in due if p["phase"] != "active" and self.in_sprint(p) and removable_ids(p) and not self.asked_lately(p)]
                 if sprint:
-                    await self.remove_pairs(sprint, patient=False)
+                    await self.answers(self.beside(self.remove_pairs(sprint, patient=False), []))
                 done = {p["slug"] for p in sprint}
                 stale = [p for p in due if p["phase"] != "active" and p["slug"] not in done and p["slug"] not in self.cancelling and p["slug"] not in self.bulk_slugs]
                 heavy = [p for p in stale if removable_ids(p) and int(p.get("bulk_refused") or 0) < BULK_REFUSED_MAX]
@@ -9324,7 +9433,7 @@ class Controller:
                             self.error = core.clean_error(error)
                 self.settling[key] = asyncio.create_task(settle(), name=key)
             self.settling = {k: t for k, t in self.settling.items() if not t.done()}
-            await asyncio.sleep(self.cancel_nap())  # (1.155.41: half a second, or till the next cancel time when that is sooner)
+            await self.cancel_rest()
 
     async def run(self) -> None:
         jobs: list[asyncio.Task] = []
