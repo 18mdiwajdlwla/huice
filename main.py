@@ -61,7 +61,7 @@ D = decimal.Decimal
 UTC = dt.timezone.utc
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 DAY_MS = 86_400_000
-VERSION = "1.155.46"
+VERSION = "1.155.47"
 if __name__ == "__main__":
     # 1.122.0: live.py imports this module as "main" — under `python main.py` that used to be a second copy of it (its own
     # CALENDAR with the default special days, not the configured ones; its own classes): the running module is "main" too
@@ -2594,8 +2594,13 @@ class Store:
     fsync while the streams' frames wait (1.88.0). A write is read back at once: the queued records overlay the table
     (get, items, keys) until they are committed. flush() waits for the queue to be on disk: before a real order goes out
     (its hash), before a structural write (a delete queued behind a put of the same key must not be undone by it), at
-    the close. A ":memory:" store writes synchronously: a memory database belongs to one connection."""
+    the close. A ":memory:" store writes synchronously: a memory database belongs to one connection.
+    1.155.47 (the read-only audit's P2-012): a record no database takes is set aside (``aside``) and what is queued behind it written:
+    one such record failed the whole batch, each second again, and nothing the bot saved from then on reached the disk."""
     FLUSH_SECONDS = 10.0
+    # A failure that is the record's own, whatever the disk does: half a surrogate pair in its key (a text with no UTF-8), or longer
+    # than SQLite takes. Any other is the database's (full, locked, damaged): the batch is kept whole and tried again, as before
+    ROW_FAULTS = (UnicodeError, OverflowError, sqlite3.DataError)
 
     def __init__(self, path: str, persist: bool = True):
         # 1.155.10 (outside audits, 12-04: A §4 --calib): ``persist=False`` on a file opens what is there and nothing else — no folder
@@ -2625,6 +2630,10 @@ class Store:
         self.written = 0       # the last version committed
         self.closing = False
         self.write_error = ""  # the writer's last failure (it tries again every second; the records stay readable meanwhile)
+        # 1.155.47: the writes no database takes: (version, their rows, why, since when: monotonic). Read from ``pending`` for as long as the
+        # process runs, not there after a restart; gone from here once a later write of the record is on disk
+        self.aside: list[tuple[int, dict[str, str | None], str, float]] = []
+        self.behind: float | None = None  # ...and since when the oldest write not on disk has waited (behind_s)
         self.writer: threading.Thread | None = None
         self.writer_conn: sqlite3.Connection | None = None
         if path != ":memory:" and persist:
@@ -2642,7 +2651,10 @@ class Store:
             queued = self.pending.get(key)
         if queued is not None:
             return copy.deepcopy(default) if queued[1] is None else json.loads(queued[1])  # None: a delete not committed yet
-        row = self.conn.execute("SELECT v FROM records WHERE k=?", (key,)).fetchone()
+        try:
+            row = self.conn.execute("SELECT v FROM records WHERE k=?", (key,)).fetchone()
+        except UnicodeEncodeError:  # 1.155.47: a key no database takes (ROW_FAULTS): not there
+            row = None
         return json.loads(row[0]) if row else copy.deepcopy(default)
 
     UPSERT = "INSERT INTO records(k,v) VALUES (?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v"
@@ -2676,6 +2688,8 @@ class Store:
                 for key, text in rows:
                     self.pending[key] = (self.version, text)
                 self.queue.append((self.version, rows))
+                if self.behind is None:
+                    self.behind = time.monotonic()
                 self.lock.notify_all()
         for key, _ in rows:
             self._bump(key)
@@ -2690,6 +2704,94 @@ class Store:
             conn.executemany("DELETE FROM records WHERE k=?", gone)
         if kept := [(k, v) for k, v in last.items() if v is not None]:
             conn.executemany(cls.UPSERT, kept)
+
+    @staticmethod
+    def _text(text: str) -> str:
+        """A record's JSON as the database takes it: one with half a surrogate pair in it (an emoji cut in two by whoever sent the text)
+        in JSON's own escapes — the same value once read."""
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            return json.dumps(json.loads(text))
+        return text
+
+    @staticmethod
+    def shown(key: str) -> str:
+        """A record's key as a message can carry it."""
+        return key[:60].encode("utf-8", "backslashreplace").decode("utf-8")
+
+    @staticmethod
+    def _moves(rows: dict[str, str | None]) -> bool:
+        """Whether a write both saves and deletes (replace: a record moved from one key to another)."""
+        return len({text is None for text in rows.values()}) > 1
+
+    @classmethod
+    def _shortened(cls, batches: list) -> list:
+        """Batches that failed, as they wait for the next try. 1.154.33 (an outside review, R14): a disk that stays full holds a row per
+        key here, not every write made meanwhile (each of them kept, the queue grew without end and each retry walked it all) — a row
+        that a later one of these writes again is left out: in one transaction the last one wins anyway (_apply). 1.155.47: each batch
+        keeps its own version and a move stays whole, the row it follows with it. They were merged into one batch: one record in it that
+        no database takes (_apply_apart), one delete, and all of them were set aside for it — then forgotten, under a version none of
+        them had."""
+        later: set[str] = set()
+        kept = []
+        for version, rows in reversed(batches):
+            last = dict(rows)
+            if not cls._moves(last):
+                last = {key: text for key, text in last.items() if key not in later}
+                later.update(last)
+            if last:
+                kept.append((version, list(last.items())))
+        return kept[::-1]
+
+    def _apply_apart(self, conn: sqlite3.Connection, batch: list) -> list[tuple[int, dict[str, str | None], str, float]]:
+        """``batch`` with a record in it that fails by itself (ROW_FAULTS): each record on its own, in one transaction all the same; what
+        does not go in is returned (``aside``). A move (_moves) goes whole or not at all — with the new record left out and the old one
+        deleted, a restart would find neither."""
+        out = []
+        with conn:
+            conn.execute("BEGIN")
+            for version, rows in batch:
+                last = dict(rows)  # (the last row of a key wins, as in _apply)
+                for unit in ([last] if self._moves(last) else [{key: text} for key, text in last.items()]):
+                    conn.execute("SAVEPOINT one")
+                    try:
+                        for key in [key for key, text in unit.items() if text is None]:
+                            with contextlib.suppress(*self.ROW_FAULTS):  # (a key that fails by itself is not in the table: nothing of it to delete)
+                                self._apply(conn, [(key, None)])
+                        self._apply(conn, [(key, self._text(text)) for key, text in unit.items() if text is not None])
+                    except self.ROW_FAULTS as error:
+                        conn.execute("ROLLBACK TO one")
+                        why = "名字里有存不下的字，比如半个表情符号" if isinstance(error, UnicodeError) else "太长，超过数据库的上限"
+                        out.append((version, unit, why, time.monotonic()))
+                    conn.execute("RELEASE one")
+        return out
+
+    def _set_aside(self, through: int, left: list) -> None:
+        """(Under the lock, once the batch up to ``through`` is written.) ``left`` joins what is set aside. A record of it whose later
+        write is on disk is over; one whose later write does not go in either has its place there, as old as the first. What stood
+        in one write with it (a move: the old record's delete) goes to the writer again once that later write is on disk, and
+        waits until it is — the old record deleted and the new one nowhere, a restart would find neither. A record that goes to the
+        writer again stays in its place here until that is over: who waits for it is not told meanwhile that it is on disk."""
+        every, kept, since = [*self.aside, *left], [], {}
+        out = {(key, version) for version, rows, _, _ in every for key in rows}
+        for version, rows, why, at in every:
+            at = min([at, *(since[key] for key in rows if key in since)])
+            since.update(dict.fromkeys(rows, at))
+            now = {key: self.pending[key][0] if key in self.pending else 0 for key in rows}  # each one's latest write (0: on disk, some time ago)
+            rows = {key: text for key, text in rows.items() if now[key] > through or (key, now[key]) in out}  # (its latest write not on disk)
+            rest = [(key, text) for key, text in rows.items() if now[key] == version]
+            new = [key for key, text in rows.items() if text is not None]
+            if not new or len(rows) < len(now) and all(now[key] == version for key in new):
+                if rest:  # nothing keeps it back any more, or it is another write than the one that did not go in
+                    self.version += 1
+                    self.pending.update({key: (self.version, text) for key, text in rest})
+                    self.queue.append((self.version, rest))
+                if new:
+                    kept.append((version, rows, why, at))
+            elif rest or any(now[key] > through for key in rows):  # (else each one's later write is set aside in its own place)
+                kept.append((version, rows, why, at))
+        self.aside = kept
 
     def _overlay(self, prefix: str) -> dict[str, str | None]:
         """The queued records under ``prefix``: key -> JSON (None: queued for deletion)."""
@@ -2819,39 +2921,50 @@ class Store:
                     return
                 batch = list(self.queue)
             rows = [row for _, rows in batch for row in rows]
-            through = batch[-1][0]
+            through, began, left = batch[-1][0], time.monotonic(), []
             try:
-                with self.writer_conn:  # type: ignore[union-attr]
-                    self._apply(self.writer_conn, rows)  # type: ignore[arg-type]
+                try:
+                    with self.writer_conn:  # type: ignore[union-attr]
+                        self._apply(self.writer_conn, rows)  # type: ignore[arg-type]
+                except self.ROW_FAULTS:
+                    left = self._apply_apart(self.writer_conn, batch)  # type: ignore[arg-type]
             except Exception as error:
                 with self.lock:
                     self.write_error = f"{type(error).__name__}: {str(error)[:80]}"
-                    # 1.154.33 (an outside review, R14): the failed batches merged into one — the last row of each key, what _apply
-                    # writes of them anyway (they go in one transaction) — so a disk that stays full holds one row per key here, not
-                    # every write made meanwhile (each of them kept, the queue grew without end and each retry walked it all)
-                    merged: dict[str, str | None] = {}
-                    for _, batch_rows in self.queue[:len(batch)]:
-                        for key, text in batch_rows:
-                            merged[key] = text
-                    self.queue[:len(batch)] = [(through, list(merged.items()))]
+                    kept = self._shortened(batch)
+                    self.queue[:len(batch)] = kept
                     self.lock.notify_all()
                     if self.closing:
                         # 1.154.76 (an outside audit, P1-11): closing with the write still failing — given up, said in the log, not
                         # retried each second until the process is killed: close() waited its five seconds, then closed this
                         # thread's connection under it from another thread
-                        LOG.error("关闭时数据库仍写不进（%s）：放弃没写入的 %d 条", self.write_error, len(merged))
+                        LOG.error("关闭时数据库仍写不进（%s）：放弃没写入的 %d 条", self.write_error, len({key for _, rows in kept for key, _ in rows}))
                         return
                 time.sleep(1.0)
                 continue
+            if left:
+                known = self.aside_rows()
+                for key, why in {key: why for _, unit, why, _ in left for key, text in unit.items() if text is not None and key not in known}.items():
+                    LOG.error("数据库：记录 %s 本身写不进（%s），单独放着，别的照常写入", self.shown(key), why)
             with self.lock:
                 del self.queue[:len(batch)]
                 self.written, self.write_error = through, ""
-                for key in [k for k, (ver, _) in self.pending.items() if ver <= through]:
+                if left or self.aside:
+                    self._set_aside(through, left)
+                held = {key for _, unit, _, _ in self.aside for key in unit}
+                for key in [k for k, (ver, _) in self.pending.items() if ver <= through and k not in held]:
                     del self.pending[key]
+                self.behind = began if self.queue else None  # (what is queued now came after this batch was taken)
                 self.lock.notify_all()
 
-    def flush(self, timeout: float = FLUSH_SECONDS) -> bool:
-        """Wait until everything queued is committed; False when it is not within ``timeout`` (the writer failing)."""
+    def _lacks(self, keys: Any = None) -> str:
+        """(Under the lock.) Why a record set aside is not on disk — one of ``keys``, any of them when None; "" when there is none."""
+        return next((f"记录 {self.shown(next(key for key, text in rows.items() if text is not None))} 本身写不进：{why}"
+                     for _, rows, why, _ in self.aside if keys is None or any(key in rows for key in keys)), "")
+
+    def flush(self, timeout: float = FLUSH_SECONDS, keys: Any = None) -> bool:
+        """Wait until everything queued is committed; False when it is not within ``timeout`` (the writer failing), or with a
+        record set aside (1.155.47) — ``keys``: with one of these only, for who asks about its own records."""
         if self.writer is None:
             return True
         deadline = time.monotonic() + timeout
@@ -2861,7 +2974,7 @@ class Store:
                 if left <= 0:
                     return False
                 self.lock.wait(left)
-        return True
+            return not self._lacks(keys)
 
     def mark(self) -> int:
         """The latest write queued so far: what reached() waits for (1.154.26). 0 with no writer (written as it is put)."""
@@ -2870,8 +2983,10 @@ class Store:
         with self.lock:
             return self.version
 
-    def reached(self, mark: int, timeout: float = FLUSH_SECONDS) -> bool:
-        """Wait until the write marked (mark) is committed; False when it is not within ``timeout`` — the writer failing.
+    def reached(self, mark: int, timeout: float = FLUSH_SECONDS, keys: Any = None) -> bool:
+        """Wait until the write marked (mark) is committed; False when it is not within ``timeout`` — the writer failing — or when a
+        record is set aside (1.155.47): one of ``keys``, any at all when None. Whoever acts on its own record being on disk — an
+        order's hash, a pause — names it: another's, set aside, neither holds it back nor is taken for its own.
         Unlike flush, not for what was queued after it: the bot never stops writing, and a setting's confirmation is about
         that setting (Bot.control_durable)."""
         if self.writer is None:
@@ -2883,15 +2998,32 @@ class Store:
                 if left <= 0:
                     return False
                 self.lock.wait(left)
-        return True
+            return not self._lacks(keys)
+
+    def fault(self, keys: Any = None) -> str:
+        """Why something is not on disk: the writer's last failure, else that of a record set aside (one of ``keys``; any when None); ""."""
+        with self.lock:
+            return self.write_error or self._lacks(keys)
+
+    def behind_s(self) -> float:
+        """How long the oldest write not on disk has waited, seconds — the writer failing, or hung; 0 when none waits. Not counted: what is
+        set aside, which waits for nothing."""
+        with self.lock:
+            return 0.0 if self.behind is None else time.monotonic() - self.behind
+
+    def aside_rows(self) -> dict[str, tuple[str, float]]:
+        """The records set aside: key -> (why, seconds since). (Not the deletes that wait with one: _apply_apart.)"""
+        with self.lock:
+            return {key: (why, time.monotonic() - at) for _, rows, why, at in self.aside for key, text in rows.items() if text is not None}
 
     def line(self) -> str:
         """The writer's state in a line (/diag)."""
         if self.writer is None:
             return "同步写入（内存库）"
         with self.lock:
-            queued, error = len(self.queue), self.write_error
-        return (f"后台写入，排队 {queued} 批" if queued else "后台写入，无积压") + (f"；最近错误：{error}" if error else "")
+            queued, error, why = len(self.queue), self.write_error, self._lacks()
+        return ((f"后台写入，排队 {queued} 批" if queued else "后台写入，无积压") + (f"；最近错误：{error}" if error else "")
+                + (f"；⚠️ 有 {len(self.aside_rows())} 条写不进，单独放着，重启后会没有（{why}）" if why else ""))
 
     def close(self) -> None:
         if self.writer is not None:
@@ -25887,6 +26019,8 @@ class Bot:
         return Request(COMMAND_ALIASES.get(raw_command, raw_command), parts[1:], chat, thread, user_id,
                        raw=text[len(parts[0]):].strip())
 
+    change_begun: Request | None = None  # 1.155.47: the last command begun that changes the trading (telegram_change)
+
     async def process_message(self, message: dict) -> None:
         if forwarded(message):
             return  # 1.155.34 (the ninth outside audit, S-15): another's words, or the admin's own of another time — no command now
@@ -25910,7 +26044,8 @@ class Bot:
             elif why := self.group_refusal(req):
                 reply = why
             else:
-                change = self.telegram_change(req)
+                if change := self.telegram_change(req):
+                    self.change_begun = req
                 reply = handler(req)
             if inspect.isawaitable(reply):
                 reply = await reply
@@ -25927,6 +26062,10 @@ class Bot:
         if change:  # 1.155.34 (the ninth outside audit, S-12): kept beside the control page's changes (/live log reads them)
             said = reply if isinstance(reply, str) else ""
             self.control_log_add(" ".join([req.command, *req.args])[:200], "Telegram", said, ok=not said.startswith("❌"))
+            if said and (later := self.change_begun) is not None and later is not req:
+                # 1.155.47: overtaken — the commands run side by side now: a slow one's answer (a resume whose write waits, a withdrawal) comes
+                # after that of one sent since, and would read as the last word
+                reply = f"{said}\n（这条做完之前你又发了 {' '.join([later.command, *later.args])[:60]}，那条已经在执行：以后发的为准）"
         await self.answer(req, reply, markup, html_mode)
 
     async def answer(self, req: Request, reply: Any, markup: dict | None = None, html_mode: bool = False) -> None:
@@ -36142,25 +36281,26 @@ class Bot:
 
     CONTROL_KEPT_S = 3.0  # a setting's save waits this long for the database to have it before the page is told it has not
 
-    async def control_durable(self, mark: int | None = None) -> str:
+    async def control_durable(self, mark: int | None = None, keys: Any = ("control:env",)) -> str:
         """Why what was just saved is not in the database yet, "" when it is (1.154.26, the audit of 11-18, 10). A save answered
         已保存并生效 the moment the record was queued for the store's writer; with the writer failing (a full disk: /diag alone
         said so) the setting was in force in memory only — LIVE=off, a pause, a lower cap — and a restart brought the old
         value back: real trading on again, nobody having chosen it. ``mark``: the store's mark as the record was queued (now,
-        when not given: call this before anything else is awaited). Waits CONTROL_KEPT_S at the most, off the loop."""
+        when not given: call this before anything else is awaited); ``keys``: the records it is about (1.155.47: another
+        record, one no database takes, says nothing of these). Waits CONTROL_KEPT_S at the most, off the loop."""
         store = self.store
         if getattr(store, "writer", None) is None or not callable(getattr(store, "reached", None)):
             return ""  # (a store in memory writes as it is put; a stand-in has no writer to wait for)
         try:
             mark = store.mark() if mark is None else mark
             # (the wait itself bounded too: the thread it runs in may not be had at once — the pool busy with other blocking calls)
-            if await asyncio.wait_for(asyncio.to_thread(store.reached, mark, self.CONTROL_KEPT_S), self.CONTROL_KEPT_S + 1.0):
+            if await asyncio.wait_for(asyncio.to_thread(store.reached, mark, self.CONTROL_KEPT_S, keys), self.CONTROL_KEPT_S + 1.0):
                 return ""
         except asyncio.TimeoutError:
             pass
         except Exception as error:
             return type(error).__name__
-        return str(getattr(store, "write_error", "") or "") or f"数据库还在写前面排队的内容，{self.CONTROL_KEPT_S:g} 秒内没轮到"
+        return store.fault(keys) or f"数据库还在写前面排队的内容，{self.CONTROL_KEPT_S:g} 秒内没轮到"
 
     @staticmethod
     def control_unkept(why: str, back: str = "保存前的值") -> str:
@@ -37055,7 +37195,8 @@ class Bot:
                                + f"、按哈希单读 {sync['reads']} 张" + (f"（另 {sync['later']} 张轮到再读）" if sync["later"] else "")
                                + f"、核对 {sync['records']} 条记录 {sync['work_s']:.1f}s"
                                # 1.154.9: the minute's positions check, in the step too (its pages: the pre-open mode's positions)
-                               + (f"；每分钟一次的持仓核对上次 {late['s']:.1f}s（{late['pages']} 页）" if (late := getattr(self, "live_late_last", None)) else "") + "）")
+                               + (f"；每分钟一次的持仓核对上次 {late['s']:.1f}s（{late['pages']} 页）" if (late := getattr(self, "live_late_last", None)) else "")
+                               + (f"，跳过了 {len(bad)} 个市场里读不懂的持仓（/live fills 看是哪一行）" if (bad := getattr(self, "live_murky", None)) else "") + "）")
                 rates = getattr(self, "live_request_rates", None)
                 if name == "模拟交易" and rates and (rate_list := rates()):
                     # 1.154.3: not "the same API key" any more — the pre-open mode may have its own (PREOPEN_API_KEY); each key's
@@ -38108,8 +38249,18 @@ class Bot:
                      self.settings()["mode"], sum(not t.done() for t in self.deliveries.values()))
             self.last_log["heartbeat"] = time.monotonic()
 
-    COMMAND_TIMEOUT_S = 90  # a command's handling is cut off after this long (the updates are handled one after another)
+    COMMAND_TIMEOUT_S = 90  # a command's handling is cut off after this long
     OFFSET_KEPT_S = 2.0     # 1.154.85: an update's acknowledgement waits this long at most for the database, then the update is acted on all the same
+    # 1.155.47 (the read-only audit's P2-008): the updates were acted on one after another, each wholly over before the next was looked at: a
+    # /live pause sent while /samples was made, or while /live positions waited for a Predict that does not answer, took effect up to a
+    # minute and a half later. Each is a task of its own now, begun in the order they were sent, and the next waits for it this long at
+    # the most: the owner's last word stays the last one (what a command changes, it changes before it first waits for anything),
+    # and quick ones are answered in their order
+    COMMAND_HOLD_S = 1.0
+    # ...but the reports: they change nothing and take seconds of arithmetic. No command waits for one; one is made at a time, in the
+    # order asked for (reports_run), as before — two exports at once would hold twice the records
+    COMMAND_REPORTS = frozenset({"/samples", "/journal", "/summary", "/export", "/tally", "/markout", "/calib"})
+    REPORTS_DUE = "telegram:reports"  # ...the updates of those whose turn has not come: a stop leaves them to the next process, as the updates it did not reach
 
     async def offset_kept(self) -> None:
         """Wait (off the loop, OFFSET_KEPT_S at most) until telegram_offset, just queued, is on disk (1.154.85, an outside audit, 11-28):
@@ -38136,6 +38287,45 @@ class Bot:
         with contextlib.suppress(Exception):
             await self.reply(req, f"⌛ {' '.join([req.command, *req.args[:1]])} 处理超过 {self.COMMAND_TIMEOUT_S} 秒，已中止（可能只做了一部分）。"
                              + ("请稍后重发；真实交易的状态先用 /live 看。" if req.command == "/live" else "请稍后重发。"))
+
+    def command_report(self, update: dict) -> bool:
+        """Whether an update asks for one of the administrator's reports (COMMAND_REPORTS)."""
+        message = update.get("message")
+        with contextlib.suppress(Exception):  # (one that does not read is process_update's to say)
+            if isinstance(message, dict) and is_admin(message, self.config):
+                req = self.parse_request(message)
+                return req is not None and req.command in self.COMMAND_REPORTS
+        return False
+
+    async def command_act(self, update: dict) -> None:
+        """One update acted on, for COMMAND_TIMEOUT_S at the most; an error of it is logged, never raised."""
+        try:
+            await asyncio.wait_for(self.process_update(update), timeout=self.COMMAND_TIMEOUT_S)  # 1.131.1: one stuck command never holds the rest
+        except asyncio.TimeoutError:
+            self.log_limited("command", f"命令处理超过 {self.COMMAND_TIMEOUT_S} 秒，已中止")
+            await self.command_cut(update)
+        except Exception as error:
+            self.log_limited("command", "命令处理异常：" + clean_error(error))
+
+    def command_begin(self, job: Any) -> asyncio.Task:
+        """``job`` begun beside the commands loop, which ends it with itself (commands_out)."""
+        task = asyncio.create_task(job, name="command")
+        self.commands_out.add(task)
+        task.add_done_callback(self.commands_out.discard)
+        return task
+
+    def reports_begin(self) -> None:
+        """The reports due begun, unless one is being made: the rest then follow it by themselves."""
+        if self.reports_due and (self.reports_task is None or self.reports_task.done()):
+            self.reports_task = self.command_begin(self.reports_run())
+
+    async def reports_run(self) -> None:
+        """The reports due made one at a time, the oldest first, until none is left or the bot stops. Each is taken off the list
+        before it is begun: one that ends the process is not begun again by the next."""
+        while self.reports_due and not self.stopping.is_set():
+            update = self.reports_due.pop(0)
+            self.store.put(self.REPORTS_DUE, self.reports_due)
+            await self.command_act(update)
 
     async def process_update(self, update: dict) -> None:
         message = update.get("message")
@@ -38285,6 +38475,23 @@ class Bot:
                 raise RuntimeError("Telegram 又接受这个 Token 了：重启，恢复正常运行")
             LOG.info("Telegram 已恢复 @%s：注册菜单，开始接收命令", self.username)
             await self.register_menu()
+        self.commands_out: set[asyncio.Task] = set()  # the commands under way (command_begin)
+        self.reports_task: asyncio.Task | None = None
+        due = self.store.get(self.REPORTS_DUE)
+        self.reports_due: list[dict] = [update for update in due if isinstance(update, dict)] if isinstance(due, list) else []
+        self.reports_begin()  # (those the last process did not get to)
+        try:
+            await self.updates_loop()
+            if self.commands_out:  # a stop: what is under way is finished, for as long as run() lets this loop
+                await asyncio.wait(set(self.commands_out))
+        finally:
+            out = list(self.commands_out)
+            for task in out:
+                task.cancel()
+            await asyncio.gather(*out, return_exceptions=True)
+
+    async def updates_loop(self) -> None:
+        """commands_loop's own: Telegram's updates read, each acknowledged and begun, until the bot stops."""
         offset = int(self.store.get("telegram_offset", 0))
         failures = 0
         while not self.stopping.is_set():
@@ -38306,16 +38513,15 @@ class Bot:
                     # it again — a /live resume, a setting, a button tap (taps have no age limit) — over whatever the owner had decided
                     # meanwhile on the control page. Now each update is acted on once at most: one cut by a stop is not run again (its
                     # sender saw no answer; the updates not reached before the stop are still the next process's)
-                    self.store.put("telegram_offset", int(update["update_id"]) + 1)
                     offset = int(update["update_id"]) + 1
+                    if report := self.command_report(update):  # (on its list with the same write: never acknowledged and nowhere, never made twice)
+                        self.reports_due.append(update)
+                    self.store.put_many([*([(self.REPORTS_DUE, self.reports_due)] if report else []), ("telegram_offset", offset)])
                     await self.offset_kept()
-                    try:
-                        await asyncio.wait_for(self.process_update(update), timeout=self.COMMAND_TIMEOUT_S)  # 1.131.1: one stuck command never holds the rest
-                    except asyncio.TimeoutError:
-                        self.log_limited("command", f"命令处理超过 {self.COMMAND_TIMEOUT_S} 秒，已中止")
-                        await self.command_cut(update)
-                    except Exception as error:
-                        self.log_limited("command", "命令处理异常：" + clean_error(error))
+                    if report:
+                        self.reports_begin()
+                    else:  # 1.155.47: a task of its own, waited for COMMAND_HOLD_S at the most
+                        await asyncio.wait({self.command_begin(self.command_act(update))}, timeout=self.COMMAND_HOLD_S)
             except Exception as error:
                 failures += 1
                 self.log_limited("poll", "TG 轮询异常：" + clean_error(error))
@@ -38496,7 +38702,7 @@ class Bot:
             # (1.155.18, P2-12: the store's queued writes committed now — see SHUTDOWN_FLUSH_SECONDS)
             with contextlib.suppress(Exception):
                 if not self.store.flush(SHUTDOWN_FLUSH_SECONDS):
-                    LOG.warning("停止时数据库还有写入 %.0f 秒内没写完：%s", SHUTDOWN_FLUSH_SECONDS, self.store.write_error or "写入线程未应答")
+                    LOG.warning("停止时还有内容没写进数据库（最多等 %.0f 秒）：%s", SHUTDOWN_FLUSH_SECONDS, self.store.fault() or "写入线程未应答")
             LOG.info("Stopped safely (exit %s; the stop took %.1f s)", exit_code, SHUTDOWN_BUDGET_SECONDS - left())
         return exit_code
 
