@@ -52,6 +52,7 @@ import logging
 import math
 import re
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass
 from decimal import Decimal as D
@@ -107,6 +108,12 @@ ERROR_RETRY_MS = 30_000   # ...and one whose placement raised (a read failed, th
 WRITE_PROBE_KEY = "write_probe"  # 1.155.43: the ledger's own value written to see whether the file takes a write again (Ledger.writable)
 WRITE_RETRY_MS, WRITE_RETRY_MAX_MS = 500, 10_000  # 1.155.43: a ledger that could not be written is tried again this long on (the loop's next turn), doubling to the cap (Controller.write_again)
 WRITE_BUSY_MS = 50  # 1.155.43: ...and how long a write waits for another program's lock on the file before it is refused (sqlite3's own 5 seconds each stood the whole bot still, its withdrawals with it: 10 and 15 seconds on end measured). 1.155.46 (the tenth outside review, P1-005): the first one too — it still waited those 5 seconds, and a withdrawal at its cancel time went out behind it, 5.0 s late
+# 1.155.49 — a commit puts its pages in the ledger's log (WAL) and is done; the one that takes the log past this many pages also folds it into the
+# file, and waits for the disk to have it: up to 1.3 s of the event loop in one save on the volume the bot runs on (/diag, 12-24 14:09; it takes
+# 3,000 writes a second), at SQLite's own thousand. A tenth as many, ten times as often — on a stand-in for that disk the longest save 1.35 s -> 0.15 s,
+# all of them together 6% more; 1,500 saves all over the file, a page each: the longest 0.30 s -> 0.04 s, together 0.46 s -> 0.80 s. Not in a
+# thread: a second connection that folds while this one writes can damage the file (SQLite's WAL-reset bug, every version before 3.51.3)
+LOG_FOLD_PAGES = 100
 LOCK_WAIT_MS = 5_000  # ...and how long such a lock goes on before it is told (Controller.wrote): what that one write waited out in silence before
 HALT_MS = 180_000         # a stock card's exchange quote whose own time stands still this long in session: trading halted (a VI, a 临停)
 STALE_HOLD = "（行情超过 1 分钟没更新，先不恢复）"  # 1.155.30: a hold kept while the stock's feed is quiet in session (card_hold)
@@ -262,16 +269,19 @@ class Ledger:
     moved in since (ArchiveShare)."""
     rewrites = 0  # passes of this process (any ledger's) that replaced a record the archive already held: its rows did not only grow, and the counts kept of them are read afresh (ArchiveShare)
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, beside: bool = False):
+        """``beside``: opened and read in another thread than the one it is used on (1.155.49, LiveBot.preopen_open) — handed over once it is
+        read, and one thread's alone from then on."""
         if path != ":memory:":
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.path = path
-        self.conn = sqlite3.connect(path)
+        self.conn = sqlite3.connect(path, check_same_thread=not beside)
         if self.conn.execute("PRAGMA page_count").fetchone()[0] == 0:
             # 1.155.18 (the sixth outside audit, P2-16): a new file hands the pages the archive's purge frees back to the disk (release_space);
             # a file made before keeps its own setting (a change needs a VACUUM of it all) and reuses them for what it writes next
             self.conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
         self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute(f"PRAGMA wal_autocheckpoint={LOG_FOLD_PAGES}")
         # 1.155.18 (the sixth outside audit, P2-13): NORMAL, as the bot's own store — under WAL a commit is then kept through a crash or a
         # kill of the process (the case a redeploy is), only a power loss of the host may take the last ones back (never the file's
         # integrity); this mode's records of orders lost that way are its account's at the next start (unmanaged: the orphans' sweep).
@@ -312,6 +322,8 @@ class Ledger:
         # every record's orders, 78,000 of them on 11-18 — more than half of that check's time on the event loop
         self.unsure: dict[str, dict] = {}  # the records with an order sent whose fills were not known for certain when last saved
         self.filled: dict[str, dict] = {}  # the records an order of which had filled something when last saved, or has since (note_filled)
+        self.moved: collections.deque = collections.deque(maxlen=3)  # 1.155.49: the keys each of the last passes moved to the archive (index: one that comes back)
+        self.archived_at = 0  # ...and when the last pass that ended was made (Controller: a start's is made as the file is read, opened_ledger)
         self.unordered = False  # a record put back among the working ones out of its place (never by this code: a test's): sorted again at the next walk
         self.unsaved: dict[str, None] = {}  # 1.155.43: the keys whose copy in the file is not what memory holds: a write of theirs failed (keep, drop, move)
         self.owed: dict[str, Any] = {}  # ...and the settings rows the file did not take, by name: an operator's pause or resume, a loss line's trip (put)
@@ -357,6 +369,8 @@ class Ledger:
             elif kept != "":
                 self.by_hash[digest] = slug
         if slug not in self.seq:  # (its place in ``rows``: entered now, or loaded — a record saved again keeps its place there, and here)
+            if any(slug in keys for keys in self.moved):
+                Ledger.rewrites += 1  # (1.155.49: back from the archive, saved by a task that still had it: in both tables now, and counted there no more)
             self.seq[slug] = self.seq_next
             self.seq_next += 1
         if row.get("accounted"):
@@ -878,6 +892,7 @@ class Ledger:
             key = str(p.get("key") or "")
             latest[key] = max(latest.get(key, 0), int(p.get("start_ms") or 0))
         before = now_ms - ARCHIVE_AFTER_MS
+        self.moved.append(set())
         gone = [slug for slug, p in self.rows.items() if archivable(p, before) and int(p.get("start_ms") or 0) < latest[str(p.get("key") or "")]]
         if gone:  # the table is made by the first move, not at a start: opening a ledger writes nothing it did not write before
             with self.conn:
@@ -900,9 +915,11 @@ class Ledger:
                 self.conn.executemany("DELETE FROM pairs WHERE slug=?", ((slug,) for slug in part))
             for slug in part:  # (on disk first: a chunk that could not be written leaves its records where they were)
                 self.unindex(slug, self.rows.pop(slug))
+            self.moved[-1].update(part)
             self.archived_count += added
             if added != len(part):
                 Ledger.rewrites += 1
+        self.archived_at = now_ms
         return len(gone)
 
     def purge_archive(self, now_ms: int, budget_s: float = PURGE_BUDGET_S) -> int:
@@ -3700,6 +3717,18 @@ class ArchiveShare:
         self.sent = {"up": 0, "down": 0}  # the records counted with an order sent on the side
         self.known: dict[str, tuple] = {}  # window -> the lines its archived records are counted on: the working records' windows (every window of the archive while it is read whole)
 
+    def twin(self) -> ArchiveShare:
+        """These counts once more, to be brought up to date in another thread while these stay in use (1.155.49: LiveBot.preopen_share_round)."""
+        out = ArchiveShare(self.path)
+        out.top, out.count, out.last, out.skip, out.rewrites, out.plain, out.sent = self.top, self.count, self.last, self.skip, self.rewrites, self.plain, dict(self.sent)
+        same: dict[int, ArchiveLine] = {}
+        for kind, lines in self.lines.items():
+            for key, line in lines.items():
+                same[id(line)] = copied = out.lines[kind][key] = ArchiveLine()
+                copied.records, copied.windows, copied.latest = line.records, line.windows, line.latest
+        out.known = {window: tuple(same[id(line)] for line in lines) for window, lines in self.known.items()}
+        return out
+
     def quote(self, slug: str, pair: dict) -> dict | None:
         """An archived record as the review counts it (quote_of); None for one not counted here: no order of it ever placed
         (review passes those by), a working record too (``skip``), or no plain withdrawn quote under its own key — which
@@ -3741,8 +3770,11 @@ class ArchiveShare:
     def learn(self, conn: sqlite3.Connection, window: str) -> None:
         """``known`` for a window it does not hold: the lines the archive's records of that window are counted on, read off
         the archive by the keys a window's records have — <window>, <window>#<level>, either with @<attempt>
-        (record_key, window_of) — among the rows counted (those up to ``top``)."""
+        (record_key, window_of) — among the rows counted (those up to ``top``: none of an archive nothing was moved into yet)."""
         seen: tuple = ()
+        if not self.top:
+            self.known[window] = seen
+            return
         for slug, body in conn.execute("SELECT slug, body FROM archive WHERE rowid <= ? AND (slug = ? OR (slug >= ? AND slug < ?) OR (slug >= ? AND slug < ?))",
                                        (self.top, window, window + "#", window + "$", window + "@", window + "A")):
             q = self.quote(slug, json.loads(body))
@@ -3823,6 +3855,21 @@ class ArchiveShare:
             r["filled"] += 0.0
             r["volume"] += 0.0
         return r
+
+
+MOVED_WORD = "开盘前预挂：%d 条早已结束、已撤且没成交的记录移入归档（复盘页照常统计），工作记录 %d 条"
+
+
+def opened_ledger(path: str, now_ms: int) -> Ledger:
+    """A start's ledger, opened and read in a thread (LiveBot.preopen_open, 1.155.49), its old finished quotes moved to the archive on the way
+    (Controller.archive). A move that fails is that controller's to make again, and to say."""
+    ledger = Ledger(path, True)
+    try:
+        if moved := ledger.archive_old(now_ms):
+            LOG.info(MOVED_WORD, moved, len(ledger.rows))
+    except Exception as error:
+        LOG.warning("开盘前预挂旧记录归档没做成，启动预挂时再做：%s", core.clean_error(error) or type(error).__name__)
+    return ledger
 
 
 class ShareBehind(Exception):
@@ -3939,6 +3986,64 @@ class ShareWork:
                 share.known = {window: share.known[window] for window in self.windows}
                 self.stage = "done"
         return not self.done
+
+
+class ShareReader:
+    """ShareWork beside the event loop (1.155.49): its look-ups are reads of the archive all over the disk, waited for one by one — 49.8 s of the
+    event loop's first ten minutes after the start of 12-24 (/diag), a step up to 2.1 s. On a connection of its own, in the threads
+    begin and step are called in, one at a time.
+
+    Made on the event loop, beside the records the counts are to go with (``rows``; None: the file's own, the mode off): the archive is
+    looked over as it is at that moment (a read begun here), so no pass falls between the two. The rows it reads after that are
+    those of the moment they are read, as ShareWork's steps always were."""
+    def __init__(self, path: str, rows: list[dict] | None, kept: ArchiveShare | None) -> None:
+        self.path, self.rows, self.kept, self.rewrites = path, rows, kept, Ledger.rewrites
+        self.lock, self.over = threading.Lock(), False
+        self.conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self.conn.execute("BEGIN")
+        self.conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+
+    def turn(self, what: Any) -> Any:
+        """``what``, in the calling thread, the connection its alone; let go here when the reader was closed meanwhile."""
+        try:
+            with self.lock:
+                return what()
+        finally:
+            if self.over:
+                self.close()
+
+    def begin(self) -> ShareWork:
+        return self.turn(self.first)
+
+    def first(self) -> ShareWork:
+        try:
+            rows = self.rows if self.rows is not None else read_rows(self.path)
+            self.work = ShareWork(self.conn, self.path, rows, self.kept if self.kept is not None else share_load(self.conn, self.path))
+            if self.rewrites != Ledger.rewrites:
+                self.work.share.rewrites = self.rewrites  # (a record of it replaced, or saved again, since this was made: not what is looked at here — begun again: stale)
+        finally:
+            self.conn.execute("COMMIT")
+        self.rows = None
+        return self.work
+
+    def step(self) -> bool:
+        return self.turn(lambda: self.work.step(budget_s=SHARE_STEP_S))
+
+    def rest(self) -> None:
+        """All that is left, where that is little (ShareWork.heavy)."""
+        def all_of_it() -> None:
+            while self.work.step(SHARE_READ_STEP):
+                pass
+        self.turn(all_of_it)
+
+    def close(self) -> None:
+        """Never under a statement another thread is in the middle of (a round cut short): that thread closes it then."""
+        self.over = True
+        if self.lock.acquire(blocking=False):
+            try:
+                self.conn.close()
+            finally:
+                self.lock.release()
 
 
 def share_gen(conn: sqlite3.Connection) -> int:
@@ -4582,7 +4687,13 @@ class Controller:
         import live
         self.owner = owner
         self.settings = Settings.from_config(owner.config)
-        self.ledger = Ledger(self.settings.db)
+        opened = getattr(owner, "preopen_opened", None)  # 1.155.49: read beside the loop while the process started (LiveBot.preopen_open)
+        if isinstance(opened, Ledger):
+            owner.preopen_opened = None
+            if opened.path != self.settings.db:
+                opened.close()
+                opened = None
+        self.ledger = opened if isinstance(opened, Ledger) else Ledger(self.settings.db)
         if left := getattr(owner, "preopen_unsaved", None):
             self.ledger.inherit(left)  # 1.155.46 (P1-001): what the last controller's file did not take, before anything is read off the records
         self.recon = Reconcile(self)  # 1.155.21: 对账 — the account's fills on Predict against the records, every hour (reconcile_loop)
@@ -4605,8 +4716,9 @@ class Controller:
         self.next_cancel_ms: float = float("inf")  # 1.155.41: the soonest cancel time still ahead among the resting pairs (due notes it; the cancellation loop wakes for it: cancel_nap)
         self.windows_kept: dict = {}  # 1.155.41: window_starts' verdicts, kept across the discovery passes (its ``kept``)
         self.mark_card_stops()
-        self.archived_ms = 0  # when the old finished records were last moved to the archive (archive: now, then every ARCHIVE_EVERY_MS)
-        self.archive(self.now())
+        self.archived_ms = self.ledger.archived_at  # when the old finished records were last moved to the archive (archive: now, then every ARCHIVE_EVERY_MS)
+        if not self.archived_ms:  # (1.155.49: else moved as a start read the file, beside the event loop: opened_ledger)
+            self.archive(self.now())
         self.purged_ms = self.now()  # 1.155.10: ...and the archive's oldest deleted, their counts kept (purge: the cancellation loop's, every PURGE_EVERY_MS — not at a start)
         self.account_at = 0
         self.balance = 0.0
@@ -4985,7 +5097,7 @@ class Controller:
             self.error = f"旧记录归档失败：{why}（记录原样保留，不影响挂单和撤单，{ARCHIVE_EVERY_MS // 60_000} 分钟后再试）"
             return
         if moved:
-            LOG.info("开盘前预挂：%d 条早已结束、已撤且没成交的记录移入归档（复盘页照常统计），工作记录 %d 条", moved, len(self.ledger.rows))
+            LOG.info(MOVED_WORD, moved, len(self.ledger.rows))
 
     def purge(self, now_ms: int) -> None:
         """1.155.10 (outside audits, 12-04: B P2-07): the archive's records of windows over PURGE_AFTER_MS old deleted, their counts
@@ -5421,6 +5533,8 @@ class Controller:
                      + ("：" + "；".join(f"{c.get('name') or slug} 等到 {hms(at)}" for slug, (at, c) in list(self.parked.items())[:5]) if self.parked else ""))
         if self.card_holds:
             lines.append("股票卡暂停：" + "；".join(self.card_holds.values()))
+        if unguarded := self.unguarded_text():
+            lines.append(unguarded)
         if card_line:
             lines.append(card_line)
         lines.append(f"撤单后超过 {STUCK_MS // 60_000} 分钟未结清：{len(stuck)} 场"
@@ -6155,6 +6269,29 @@ class Controller:
                 return f"{rolling.coin} 交易时段里成交时间 {quiet // 60_000} 分钟没动（临停或 VI）"
         return ""
 
+    def unguarded_text(self) -> str:
+        """1.155.49 (audit P2-023): the stock cards quoted here that have no exchange quote to be judged by, in words ("" for none):
+        card_hold judges nothing without one, so a halt — or the day's limit — is not seen and their bids stay up through it, and
+        nothing said so. Either EXCHANGE_TICKERS is set without the stock (the templates' had no 智谱 till now: the built-in
+        value has), or its feed is quiet right now, while the stock trades. Told only (/preopen, its check): what the mode quotes
+        and withdraws is as it was. The US cards are not among them: they have no exchange quote by design."""
+        if not float(self.settings.limit_gap_pct):
+            return ""  # the guard is off: said by its setting
+        now, out = self.now(), []
+        for rolling in core.preopen_cards():
+            if rolling.key not in self.settings.markets or not getattr(rolling, "exchange", ""):
+                continue
+            kind = "涨跌停和临停" if getattr(rolling, "limit_pct", 0) else "临停"
+            if rolling.symbol not in self.owner.config.tickers:
+                known = core.parse_tickers(core.DEFAULT_TICKERS, (rolling.symbol,)).get(rolling.symbol)
+                add = f"{rolling.symbol}={known.market}:{known.code}" if known is not None else f"{rolling.symbol}=市场:代码"
+                out.append(f"{rolling.coin}——环境变量 EXCHANGE_TICKERS 里没有它，读不到交易所行情，{kind}时照样挂、不会撤；"
+                           f"在 Railway 的 EXCHANGE_TICKERS 末尾加上 ,{add}（或删掉这个变量，用内置的）")
+            elif (self.in_continuous_trading(rolling, now) and rolling.key not in self.card_holds
+                  and ((q := self.exchange_quote(rolling)) is None or now - int(getattr(q, "fetched_ms", 0) or 0) > 60_000)):
+                out.append(f"{rolling.coin}——交易时段里超过 1 分钟没读到交易所行情，读到之前判断不了{kind}")
+        return "⚠️ 没有临停保护的股票卡：" + "；".join(out) if out else ""
+
     def exchange_quote(self, rolling: Any) -> Any:
         """The stock's exchange quote as the bot last fetched it (StockMarket.live: its newest print, with the time it was
         fetched — fetched only in the stock's session), None for none.
@@ -6163,9 +6300,14 @@ class Controller:
         it off, and None once the last trade is ten minutes old (live_quote, LIVE_STALE_MS). A halt's hold lifted itself at its
         tenth minute — the fetches still fresh, the trade time where the halt left it — and the next hour's windows were bid
         again through the halt; with LEAD_QUOTE off it never engaged; a stock locked at its limit and not trading lifted the
-        limit's hold the same way. The quote as fetched has neither cut: held while it is fetched and its trade time stands still."""
-        live = getattr(getattr(self.owner, "stocks", None), "live", None)
-        return live.get(getattr(rolling, "symbol", "")) if isinstance(live, dict) else None
+        limit's hold the same way. The quote as fetched has neither cut: held while it is fetched and its trade time stands still.
+        1.155.49: a print the cards hold back as doubtful (core.JumpGuard: ``live`` keeps the one before it) is judged here as it
+        was read, as ever: a stock that opens at its limit, or that stands still after a jump, is one to stay away from at once."""
+        stocks, symbol = getattr(self.owner, "stocks", None), getattr(rolling, "symbol", "")
+        live, doubted = getattr(stocks, "live", None), getattr(stocks, "doubted", None)
+        if isinstance(doubted, dict) and symbol in doubted:
+            return doubted[symbol]
+        return live.get(symbol) if isinstance(live, dict) else None
 
     def in_continuous_trading(self, rolling: Any, now_ms: int) -> bool:
         """Whether the stock trades continuously now — inside a session segment, past its first five minutes (the first
@@ -10137,6 +10279,7 @@ class Controller:
                 + (f"\n账户另有 {self.unmanaged} 笔本程序没记录的挂单（手工挂的或旧版本留下的）：不计入预挂限额，也不挡预挂"
                    + ("；其中挂在本机器人市场上的，原策略 2 分钟后自动撤掉（LIVE_ORPHAN_CANCEL）" if getattr(self.owner.config, "live_orphan_cancel", True) else "") if self.unmanaged else "")
                 + ("\n股票卡暂停：" + "；".join(self.card_holds.values()) if self.card_holds else "")
+                + (f"\n{unguarded}" if (unguarded := self.unguarded_text()) else "")
                 + ("\n发布节奏（每张卡一场一次：15 分钟卡每刻钟、5 分钟卡每 5 分钟、小时卡每小时、日卡每天；预计前后每秒扫一次）：" + "；".join(f"{key} 上次 {hms(at)}，下次预计 {hms(at + cycle_ms(key))}" for key, at in sorted(self.listed_at.items()))
                    if self.listed_at else "")
                 + (f"\n没挂的已发布场次：" + "；".join(f"{k.rsplit('-', 1)[-1]} {v}" for k, v in list(self.skipped.items())[-3:]) if self.skipped else "")
